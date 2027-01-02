@@ -44,6 +44,7 @@ from shepherd_types import (
 from engine.coords import get as get_coord
 from engine.text_input import enter_text, hotkey as do_hotkey
 from engine.routines import get_routine
+from engine.agent_code import BUILTINS, INPUT_VERBS, RefusedCode, compile_agent_code
 from engine.agent_s_adapter import AgentSAdapter
 from engine.routine_planner import RoutinePlanner, normalize_open_app_step
 from engine.task_graph import TaskGraphStore, summarize, milestone_key
@@ -125,6 +126,19 @@ def activate_app(name: str, settle: float = 1.2) -> None:
     except Exception as e:  # never let focus-setting abort the run
         print(f"[engine] activate_app({name!r}) failed (non-fatal): {e}")
     time.sleep(settle)
+
+
+def _refusal_note(refusal: str) -> str:
+    return (f"NOTHING HAPPENED: {refusal}. Use only mouse, keyboard, activate_app and "
+            "type_text calls.")
+
+
+def _activate_allowed_app(name: str, settle: float = 1.2) -> None:
+    """activate_app for model-written code: the app allowlist applies to it too."""
+    blocked = policy_engine.check_containment("open_app", str(name))
+    if blocked:
+        raise ValueError(f"[containment] {blocked['reason']}")
+    activate_app(name, settle)
 
 
 def type_text(text: str) -> None:
@@ -742,6 +756,18 @@ class ShepherdExecutionEngine:
                             self._exec_agent_code(result.code)
                             steps_done += 1
                             self._audit_code(run_id, i, result.code, "completed", act_t0)
+                        except RefusedCode as exc:
+                            # Nothing ran. Say why, so the next turn can do it differently.
+                            print(f"[engine] step {i}: {exc}")
+                            self._audit_code(run_id, i, result.code, "refused", act_t0, str(exc))
+                            self._agent_s._chain_history.append(
+                                f">>> {_refusal_note(str(exc))}")
+                            event_bus.emit("step.complete", {
+                                "run_id": run_id, "index": i, "status": "blocked",
+                                "duration_ms": int((time.time() - step_t0) * 1000),
+                                "deviation": "code_refused",
+                            })
+                            continue
                         except Exception as exc:
                             # A halt (orchestrator) cancels this agent's queued
                             # surface lease, which surfaces here while we were
@@ -1695,6 +1721,16 @@ class ShepherdExecutionEngine:
                             blocked_on = "halt_requested"
                             break
                         if plan.outcome == "action" and plan.code:
+                            refusal = self._refusal(plan.code)
+                            if refusal:
+                                # Nothing ran. Say why, so the next turn can do better.
+                                print(f"[execute_workflow] node {cur.key}: {refusal}")
+                                self._audit_code(run_id, step_no, plan.code, "refused",
+                                                 time.time(), refusal, target=cur.key)
+                                instruction = f"{instruction}\n[note] {_refusal_note(refusal)}"
+                                if forward:
+                                    forward[0]["instruction"] = instruction
+                                continue
                             over = self._limiter.exceeded()
                             if over:
                                 result_status, result_next = "blocked", "END"
@@ -2023,10 +2059,23 @@ class ShepherdExecutionEngine:
             return nullcontext()
         return self._actuation_guard()
 
+    @staticmethod
+    def _refusal(code: str) -> str:
+        """Why this code will not be run, or ""."""
+        try:
+            compile_agent_code(code)
+        except RefusedCode as e:
+            return str(e)
+        except SyntaxError:
+            pass          # running it reports that
+        return ""
+
     def _exec_agent_code(self, code: str) -> None:
         """
         Execute Agent S-generated Python/pyautogui code in a restricted namespace.
-        Agent S returns strings like: "pyautogui.click(760, 300)".
+        Agent S returns strings like: "pyautogui.click(760, 300)". What the code may
+        contain is decided in engine/agent_code.py; anything else raises RefusedCode
+        before the first action.
 
         `activate_app` is exposed so the agent can deterministically bring a target
         app to the foreground (instead of gambling that a Spotlight launch took
@@ -2044,20 +2093,19 @@ class ShepherdExecutionEngine:
         utilities like ``screenshot``/``locateOnScreen``, so a stray bare call can't
         pop a modal that stalls the run.
         """
+        compiled = compile_agent_code(code)
         ns: dict = {
-            "__builtins__": __builtins__,
+            "__builtins__": BUILTINS,
             "pyautogui": pyautogui,
             "time": time,
             "sleep": time.sleep,
-            "activate_app": activate_app,
+            "activate_app": _activate_allowed_app,
             "type_text": type_text,
         }
-        for _verb in (
-            "click", "doubleClick", "tripleClick", "rightClick", "middleClick",
-            "moveTo", "moveRel", "move", "dragTo", "dragRel", "drag",
-            "mouseDown", "mouseUp", "scroll", "hscroll", "vscroll",
-            "press", "keyDown", "keyUp", "hotkey", "typewrite", "write",
-        ):
+        if "pyperclip" in code:
+            import pyperclip
+            ns["pyperclip"] = pyperclip
+        for _verb in INPUT_VERBS:
             _fn = getattr(pyautogui, _verb, None)
             if callable(_fn):
                 ns[_verb] = _fn
@@ -2073,7 +2121,7 @@ class ShepherdExecutionEngine:
                 "terminal."
             )
         with self._actuation_lease():
-            exec(code, ns)  # noqa: S102
+            exec(compiled, ns)  # noqa: S102
 
     def _dispatch(self, step: RoutineStep, variables: dict) -> None:
         with self._actuation_lease():
