@@ -17,6 +17,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 import config as _cfg
 from config import DASHBOARD_PORT
+from dashboard.agent_link import agent_link
 from dashboard.events import event_bus
 from dashboard import fleet_trace as _fleet_trace
 from dashboard.deepgram_routes import router as deepgram_router
@@ -423,6 +424,13 @@ def _answer(decision: str, instruction: str = "", flag: str = "one_off",
         delivered = set_decision(decision, approval_id)
     if delivered or (decision == "halt" and not approval_id and _stop_runs()):
         return None
+    # Not in this process: pass it on to agents that attached from their own.
+    if not approval_id and decision != "halt":
+        open_ids = [iv["approvalId"] for iv in _interventions if iv["status"] == "pending"]
+        approval_id = open_ids[0] if len(open_ids) == 1 else ""
+    if (approval_id or decision == "halt") and agent_link.send(decision, {
+            "approval_id": approval_id, "instruction": instruction, "flag": flag}):
+        return None
     return JSONResponse({"ok": False, "error": "no agent is waiting for this answer"},
                         status_code=409)
 
@@ -457,6 +465,22 @@ async def control_decision(decision: str, request: Request) -> JSONResponse:
     return refused or JSONResponse({"ok": True, "decision": decision})
 
 
+@app.get("/api/control/next")
+async def next_commands(agent: str) -> JSONResponse:
+    """A separately-running agent polls this for approvals, stops and steers."""
+    return JSONResponse({"commands": agent_link.poll(agent)})
+
+
+def _forward(command: str, payload: dict) -> JSONResponse:
+    """Pass a command to the one agent running in another process."""
+    if agent_link.send(command, payload, only_one=True):
+        return JSONResponse({"ok": True})
+    n = agent_link.attached()
+    return JSONResponse(
+        {"ok": False, "error": f"{n} agents attached; cannot tell which one is meant" if n
+         else "no agent is attached"}, status_code=409)
+
+
 @app.post("/api/workflow/{action}")
 async def workflow_control_action(action: str, request: Request) -> JSONResponse:
     """Control Hub hook into a live workflow traversal (the milestone executor).
@@ -475,6 +499,13 @@ async def workflow_control_action(action: str, request: Request) -> JSONResponse
     /api/screenshot) and steer the traversal of the operated machine.
     """
     from engine import workflow_control
+    if (_engine_ref is None and _orchestrator is None
+            and action in ("pause", "resume", "intervene", "finalize")):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return _forward(f"workflow.{action}", body if isinstance(body, dict) else {})
     if action == "pause":
         workflow_control.request_pause()
         return JSONResponse({"ok": True, "paused": True})
@@ -766,6 +797,7 @@ async def set_mode(mode: str) -> JSONResponse:
     _cfg._runtime_mode = mode
     _state["mode"] = mode
     event_bus.emit("mode.changed", {"mode": mode})
+    agent_link.send("mode", {"mode": mode})
     return JSONResponse({"ok": True, "mode": mode})
 
 
@@ -1117,9 +1149,7 @@ async def next_intent() -> JSONResponse:
 
 @app.post("/api/steer")
 async def steer_task(request: Request) -> JSONResponse:
-    """Steer a running/suspended autonomous task (all-in-one mode)."""
-    if _engine_ref is None:
-        return JSONResponse({"error": "no engine registered"}, status_code=503)
+    """Steer a running/suspended autonomous task."""
     try:
         body = await request.json()
         text = (body.get("text") or "").strip()
@@ -1128,6 +1158,8 @@ async def steer_task(request: Request) -> JSONResponse:
         text, remember = "", True
     if not text:
         return JSONResponse({"error": "text required"}, status_code=400)
+    if _engine_ref is None:
+        return _forward("steer", {"text": text, "remember": remember})
 
     # Atomically capture the suspended task reference to avoid TOCTOU race
     # (main loop thread may clear _suspended_task between check and access).
@@ -1167,6 +1199,10 @@ async def new_task(request: Request) -> JSONResponse:
     if not text:
         return JSONResponse({"error": "text required"}, status_code=400)
 
+    # One command, so the stop cannot overtake the new goal and cancel it.
+    if _intent_queue is None and agent_link.send("new_task", {"text": text}, only_one=True):
+        return JSONResponse({"ok": True, "action": "new_task", "text": text})
+
     # Halt any running task
     if _engine_ref is not None:
         try:
@@ -1198,7 +1234,8 @@ def _stop_runs() -> bool:
 @app.post("/api/halt")
 async def halt_task() -> JSONResponse:
     """Stop the current run — used by the overlay HUD's Stop button. Halts the
-    in-process engine (and the whole fleet if the orchestrator is running)."""
+    in-process engine (and the whole fleet if the orchestrator is running), or every
+    attached agent when they run in their own processes."""
     return _answer("halt") or JSONResponse({"ok": True})
 
 

@@ -231,11 +231,14 @@ def main() -> None:
 
     if attach_url:
         try:
-            from dashboard.forwarder import start_forwarding, start_intent_polling
+            from dashboard.forwarder import (
+                start_control_polling, start_forwarding, start_intent_polling,
+            )
             start_forwarding(attach_url)
             # Pull goals submitted from the frontend (POST /api/intent) into this
             # agent's queue — the reverse channel for separately-running agents.
             start_intent_polling(attach_url, remote_intents)
+            start_control_polling(attach_url, engine, remote_intents)
             print(f"[backend] streaming to backend at {attach_url}\n")
         except Exception as e:
             print(f"[backend] Could not attach to backend: {e}")
@@ -294,7 +297,7 @@ def main() -> None:
     # share the one desktop; Browserbase agents run in parallel cloud windows.
     from orchestrator.config import ENABLE_ORCHESTRATOR, DEFAULT_SURFACE_KIND
     if ENABLE_ORCHESTRATOR:
-        _run_orchestrated(coords, telemetry, remote_intents, listen, DEFAULT_SURFACE_KIND)
+        _run_orchestrated(engine, coords, telemetry, remote_intents, listen, DEFAULT_SURFACE_KIND)
         return
 
     # ── Main loop ─────────────────────────────────────────────────────────────
@@ -524,7 +527,7 @@ def main() -> None:
 _listen_mode = False  # set True by --listen; keeps the agent serving across goals
 
 
-def _run_orchestrated(coords, telemetry, remote_intents, listen, default_kind) -> None:
+def _run_orchestrated(engine, coords, telemetry, remote_intents, listen, default_kind) -> None:
     """Multi-agent loop: every goal becomes its own agent worker, all serialized
     through the ActionArbiter. Goals can carry a surface prefix to pick the lane:
         'browser: find the cheapest flight to NYC'   → a Browserbase agent
@@ -536,6 +539,9 @@ def _run_orchestrated(coords, telemetry, remote_intents, listen, default_kind) -
         on_event=lambda t, d: event_bus.emit(t, d),
         telemetry=telemetry, coords=coords,
     )
+    # Goals run on the orchestrator's own engines, not on this one. A stop sent to this
+    # one (by the Command Center or a separate backend) means "stop everything".
+    engine.request_halt = orch.halt_all
     # Let the dashboard's fleet endpoints reach this orchestrator.
     try:
         from dashboard.server import register_orchestrator
