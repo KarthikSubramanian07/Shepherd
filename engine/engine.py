@@ -209,6 +209,13 @@ class ShepherdExecutionEngine:
         """Set by monitor_agent or spoken 'stop' command. Checked at each step boundary."""
         self._halt_flag.set()
 
+    def halt_requested(self) -> bool:
+        return self._halt_flag.is_set()
+
+    def clear_halt(self) -> None:
+        """Forget a stop that was meant for an earlier goal."""
+        self._halt_flag.clear()
+
     def request_steer(self, text: str, remember: bool = True) -> None:
         """Inject a goal amendment. Consumed at the next step boundary."""
         self._steer_queue.put((text, remember))
@@ -234,6 +241,9 @@ class ShepherdExecutionEngine:
         via the standard LIVE execute loop. Otherwise falls back to the
         reactive loop (full goal every turn until DONE/FAIL).
         """
+        # Cleared once, here: drafting the plan takes seconds, and a stop pressed
+        # meanwhile must still be set when the steps start.
+        self._halt_flag.clear()
         if AUTONOMOUS_PLAN_FIRST:
             return self._execute_autonomous_planned(goal)
         return self._execute_autonomous_reactive(goal)
@@ -279,7 +289,7 @@ class ShepherdExecutionEngine:
             except Exception as e:
                 print(f"[planner] Failed ({e}) — falling back to reactive Agent S loop")
                 event_bus.emit("routine.plan_failed", {"goal": goal, "error": str(e)})
-                return self._execute_autonomous_reactive(goal)
+                return self._execute_autonomous_reactive(goal, keep_halt=True)
 
             for i, step in enumerate(routine.steps):
                 print(f"[planner]   {i:02d} [{step.action}] {step.description or step.action}")
@@ -330,12 +340,14 @@ class ShepherdExecutionEngine:
                     mode_override="LIVE",
                     graph_key=task_key,
                     intent_text=goal,
+                    keep_halt=True,
                 )
             finally:
                 self._mode = saved_mode
 
     def _execute_autonomous_reactive(self, goal: str, plan_hint: str = "",
-                                      resume_ctx: Optional[SuspendedTask] = None) -> ExecutionResult:
+                                      resume_ctx: Optional[SuspendedTask] = None,
+                                      keep_halt: bool = False) -> ExecutionResult:
         """
         Reactive loop — Agent S plans each action from the full intent
         and current screenshot until DONE, FAIL, halt, or step budget exhausted.
@@ -376,7 +388,8 @@ class ShepherdExecutionEngine:
             print(f"[autonomous] RESUMED from step {resume_ctx.step_index}: {goal[:80]}...")
         else:
             # ── Fresh start ───────────────────────────────────────────────────
-            self._halt_flag.clear()
+            if not keep_halt:
+                self._halt_flag.clear()
             self.last_step_records = []
             self.last_trace_id = None
             self._last_run_sentry_captured = False
@@ -442,6 +455,26 @@ class ShepherdExecutionEngine:
         executed: list[RoutineStep] = list(resume_ctx.executed) if resume_ctx else []
         monitor_step = RoutineStep(action="agent_s", description=goal)
 
+        def suspend(step_index: int, **info) -> None:
+            """Park the run with everything needed to resume it."""
+            nonlocal status
+            self._halt_flag.clear()
+            self._suspended_task = SuspendedTask(
+                run_id=run_id, task_key=task_key, goal=goal,
+                plan_hint=plan_hint, memory_hint=memory_hint,
+                step_index=step_index, variables=variables,
+                executed=list(executed),
+                chain_history=list(self._agent_s._chain_history),
+                interventions=list(self._interventions),
+                graph=graph, halted_at=time.time(),
+                steps_done=steps_done,
+            )
+            status = "suspended"
+            event_bus.emit("execution.suspended", {
+                "run_id": run_id, "step_index": step_index,
+                "goal": goal, "steps_completed": steps_done, **info,
+            })
+
         try:
             with self._telemetry.span("routine.execute", oi_kind="CHAIN") as span:
                 self.last_trace_id = current_trace_id()
@@ -452,22 +485,7 @@ class ShepherdExecutionEngine:
                 for i in range(max_steps):
                     # ── 1. Halt check → save SuspendedTask ────────────────────
                     if self._halt_flag.is_set():
-                        self._halt_flag.clear()
-                        self._suspended_task = SuspendedTask(
-                            run_id=run_id, task_key=task_key, goal=goal,
-                            plan_hint=plan_hint, memory_hint=memory_hint,
-                            step_index=i, variables=variables,
-                            executed=list(executed),
-                            chain_history=list(self._agent_s._chain_history),
-                            interventions=list(self._interventions),
-                            graph=graph, halted_at=time.time(),
-                            steps_done=steps_done,
-                        )
-                        status = "suspended"
-                        event_bus.emit("execution.suspended", {
-                            "run_id": run_id, "step_index": i,
-                            "goal": goal, "steps_completed": steps_done,
-                        })
+                        suspend(i)
                         break
 
                     # ── 2. Drain steer queue (~0.1μs if empty) ────────────────
@@ -498,22 +516,7 @@ class ShepherdExecutionEngine:
 
                     verdict = self._check_monitor(monitor_step, i, run_id, AUTONOMOUS_ROUTINE_ID)
                     if verdict == "halt":
-                        self._halt_flag.clear()
-                        self._suspended_task = SuspendedTask(
-                            run_id=run_id, task_key=task_key, goal=goal,
-                            plan_hint=plan_hint, memory_hint=memory_hint,
-                            step_index=i, variables=variables,
-                            executed=list(executed),
-                            chain_history=list(self._agent_s._chain_history),
-                            interventions=list(self._interventions),
-                            graph=graph, halted_at=time.time(),
-                            steps_done=steps_done,
-                        )
-                        status = "suspended"
-                        event_bus.emit("execution.suspended", {
-                            "run_id": run_id, "step_index": i,
-                            "goal": goal, "reason": "monitor_halt",
-                        })
+                        suspend(i, reason="monitor_halt")
                         break
 
                     step_t0 = time.time()
@@ -544,6 +547,16 @@ class ShepherdExecutionEngine:
                             apps=apps or None,
                             tools=tools or None,
                         )
+
+                    # A stop that arrived while the model was thinking: drop the plan.
+                    if self._halt_flag.is_set():
+                        event_bus.emit("step.complete", {
+                            "run_id": run_id, "index": i, "status": "halted",
+                            "duration_ms": int((time.time() - step_t0) * 1000),
+                            "deviation": "plan_discarded_halt",
+                        })
+                        suspend(i)
+                        break
 
                     # ── 3. Post-predict steer check: discard stale plan ───────
                     if not self._steer_queue.empty():
@@ -629,22 +642,7 @@ class ShepherdExecutionEngine:
                             "run_id": run_id, "index": i, "error": error,
                         })
                         # Save suspended task on fail — operator can steer past the failure
-                        self._suspended_task = SuspendedTask(
-                            run_id=run_id, task_key=task_key, goal=goal,
-                            plan_hint=plan_hint, memory_hint=memory_hint,
-                            step_index=i, variables=variables,
-                            executed=list(executed),
-                            chain_history=list(self._agent_s._chain_history),
-                            interventions=list(self._interventions),
-                            graph=graph, halted_at=time.time(),
-                            steps_done=steps_done,
-                        )
-                        status = "suspended"
-                        event_bus.emit("execution.suspended", {
-                            "run_id": run_id, "step_index": i,
-                            "goal": goal, "reason": "agent_reported_fail",
-                            "error": error,
-                        })
+                        suspend(i, reason="agent_reported_fail", error=error)
                         break
 
                     if result.outcome == "help":
@@ -663,22 +661,7 @@ class ShepherdExecutionEngine:
                         event_bus.emit("step.help_requested", {
                             "run_id": run_id, "index": i, "help_message": help_msg,
                         })
-                        self._suspended_task = SuspendedTask(
-                            run_id=run_id, task_key=task_key, goal=goal,
-                            plan_hint=plan_hint, memory_hint=memory_hint,
-                            step_index=i, variables=variables,
-                            executed=list(executed),
-                            chain_history=list(self._agent_s._chain_history),
-                            interventions=list(self._interventions),
-                            graph=graph, halted_at=time.time(),
-                            steps_done=steps_done,
-                        )
-                        status = "suspended"
-                        event_bus.emit("execution.suspended", {
-                            "run_id": run_id, "step_index": i,
-                            "goal": goal, "reason": "agent_requested_help",
-                            "help_message": help_msg,
-                        })
+                        suspend(i, reason="agent_requested_help", help_message=help_msg)
                         break
 
                     if result.outcome == "wait":
@@ -892,8 +875,10 @@ class ShepherdExecutionEngine:
         mode_override: str | None = None,
         graph_key: str | None = None,
         intent_text: str = "",
+        keep_halt: bool = False,
     ) -> ExecutionResult:
-        self._halt_flag.clear()
+        if not keep_halt:
+            self._halt_flag.clear()
         self.last_step_records = []
         self.last_trace_id = None
         self._last_run_sentry_captured = False
@@ -1683,6 +1668,11 @@ class ShepherdExecutionEngine:
                         )
                         global_turn += 1
                         node_turns += 1
+                        # A stop that arrived while the model was thinking.
+                        if self._halt_flag.is_set():
+                            result_status, result_next = "blocked", "END"
+                            blocked_on = "halt_requested"
+                            break
                         if plan.branch:
                             result_branch = plan.branch
                         if plan.completed:

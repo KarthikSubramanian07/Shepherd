@@ -347,6 +347,7 @@ def main() -> None:
             # ── New task — discard any suspended state ────────────────────
             engine._suspended_task = None
             idle.clear()   # a run is starting → pause the CLI prompt
+            engine.clear_halt()
 
             intent = Intent(raw_text=raw, timestamp=time.time())
             event_bus.emit("intent.received", {"raw_text": intent.raw_text, "source": intent.source})
@@ -374,6 +375,8 @@ def main() -> None:
             # ── AUTONOMOUS mode — prefer a saved WORKFLOW, else free-form Agent S goal
             if effective_mode == "AUTONOMOUS":
                 plan = router.resolve_plan(intent, mode="AUTONOMOUS")
+                if _halted_while_routing(engine):
+                    continue
                 event_bus.emit("plan.resolved", {
                     "kind": plan.kind, "target": plan.target,
                     "confidence": plan.confidence, "source": plan.source,
@@ -427,6 +430,8 @@ def main() -> None:
                 continue
 
             plan = router.resolve_plan(intent, mode=effective_mode)
+            if _halted_while_routing(engine):
+                continue
             event_bus.emit("plan.resolved", {
                 "kind": plan.kind, "target": plan.target,
                 "confidence": plan.confidence, "source": plan.source,
@@ -606,6 +611,15 @@ def _run_orchestrated(coords, telemetry, remote_intents, listen, default_kind) -
             print("\n[shepherd] Bye."); return
         if line:
             _dispatch(line)
+
+
+def _halted_while_routing(engine) -> bool:
+    """Choosing what to run can take a model call; a stop during it cancels the goal."""
+    if not engine.halt_requested():
+        return False
+    print("[shepherd] Stopped before anything ran.\n")
+    event_bus.emit("execution.halted", {"step_index": 0, "reason": "halt_requested"})
+    return True
 
 
 def _port_in_use(port: int, host: str = "127.0.0.1") -> bool:
