@@ -12,6 +12,7 @@ data/run_traces/
 data/requests.log
 data/audit.jsonl*
 data/simulang/
+data/screenshots/
 
 # impeccable design tool (local install) + local agent settings
 .claude/

@@ -95,7 +95,9 @@ def _record_mode(routine_id: str) -> None:
     from engine.recorder import DemonstrationRecorder
 
     print(f"\n[record] Demonstration mode — routine: {routine_id}")
-    print("[record] Cmd+Shift+M = mark step  |  Cmd+Shift+Q = stop\n")
+    print("[record] Cmd+Shift+M = mark step  |  Cmd+Shift+Q = stop")
+    print("[record] Everything you type is captured, passwords included, in every app, and "
+          "each mark saves a screenshot.\n")
 
     narration_fn = None
     if FEATURES["deepgram"]:
@@ -122,12 +124,13 @@ def _record_mode(routine_id: str) -> None:
 
     print(f"\n[record] {len(steps)} steps captured. Saving to routines.json…")
 
+    keep_text = _keep_typed_text(steps)
     steps_data = [
         {
             "index":           s.index,
             "action":          s.action,
             "target":          s.target,
-            "text":            s.text,
+            "text":            s.text if keep_text else None,
             "timestamp":       s.timestamp,
             "instruction":     s.instruction,
             "screenshot_path": s.screenshot_path,
@@ -157,6 +160,20 @@ def _record_mode(routine_id: str) -> None:
     print(f"[record] ✓ Saved {len(steps)} steps → {routine_id}.demonstration")
     print("[record]   Screenshots: data/screenshots/step_NNN.png")
     print("[record]   Run 'python main.py' to execute with Agent S against this recording.\n")
+
+
+def _keep_typed_text(steps) -> bool:
+    """Whether to save what was typed. data/routines.json is tracked in git, and replay
+    does not read this text, so it is left out unless the person wants it."""
+    typed = [s for s in steps if s.text]
+    if not typed:
+        return True
+    print(f"[record] {len(typed)} steps contain text you typed. Shepherd does not need it, "
+          "and data/routines.json is shared through git.")
+    try:
+        return input("Save the typed text too? [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
 
 
 def main() -> None:
