@@ -401,10 +401,17 @@ export default function RemoteCommandCenterPage() {
                 ) : c.selected.block && c.selected.block.type !== "suspended" ? (
                   <InterventionBanner
                     agent={c.selected}
-                    onApprove={() => c.sendCommand(c.selected!.id, "approve")}
+                    onApprove={() =>
+                      c.sendCommand(c.selected!.id, "approve", {
+                        approval_id: c.selected!.block?.approvalId,
+                      })
+                    }
                     onHalt={() => c.sendCommand(c.selected!.id, "halt")}
                     onOverride={(instruction) =>
-                      c.sendCommand(c.selected!.id, "override", { instruction })
+                      c.sendCommand(c.selected!.id, "override", {
+                        instruction,
+                        approval_id: c.selected!.block?.approvalId,
+                      })
                     }
                   />
                 ) : null}

@@ -39,6 +39,7 @@ from telemetry.sentry_init import (
 )
 from telemetry.memory import ExecutionMemory
 from telemetry.evolution import RoutineEvolution
+from telemetry.redact import redact_variables
 from dashboard.events import event_bus
 
 
@@ -46,6 +47,7 @@ def _stdin_producer(
     engine: ShepherdExecutionEngine,
     remote_intents: "queue.Queue[str]",
     idle: "threading.Event",
+    interrupted: "list[dict]",
 ) -> None:
     """
     Read typed (or spoken) goals from the command line and feed them into the
@@ -56,6 +58,10 @@ def _stdin_producer(
     Only prompts while the agent is idle (`idle` is set), so the "Intent ->" prompt
     never interleaves with a run's log output.
     """
+    try:
+        _ask_about_interrupted_runs(interrupted, remote_intents.put)
+    except EOFError:
+        return
     while True:
         idle.wait()   # hold the prompt until the current run finishes
         if FEATURES["deepgram"]:
@@ -89,7 +95,9 @@ def _record_mode(routine_id: str) -> None:
     from engine.recorder import DemonstrationRecorder
 
     print(f"\n[record] Demonstration mode — routine: {routine_id}")
-    print("[record] Cmd+Shift+M = mark step  |  Cmd+Shift+Q = stop\n")
+    print("[record] Cmd+Shift+M = mark step  |  Cmd+Shift+Q = stop")
+    print("[record] Everything you type is captured, passwords included, in every app, and "
+          "each mark saves a screenshot.\n")
 
     narration_fn = None
     if FEATURES["deepgram"]:
@@ -116,12 +124,13 @@ def _record_mode(routine_id: str) -> None:
 
     print(f"\n[record] {len(steps)} steps captured. Saving to routines.json…")
 
+    keep_text = _keep_typed_text(steps)
     steps_data = [
         {
             "index":           s.index,
             "action":          s.action,
             "target":          s.target,
-            "text":            s.text,
+            "text":            s.text if keep_text else None,
             "timestamp":       s.timestamp,
             "instruction":     s.instruction,
             "screenshot_path": s.screenshot_path,
@@ -151,6 +160,20 @@ def _record_mode(routine_id: str) -> None:
     print(f"[record] ✓ Saved {len(steps)} steps → {routine_id}.demonstration")
     print("[record]   Screenshots: data/screenshots/step_NNN.png")
     print("[record]   Run 'python main.py' to execute with Agent S against this recording.\n")
+
+
+def _keep_typed_text(steps) -> bool:
+    """Whether to save what was typed. data/routines.json is tracked in git, and replay
+    does not read this text, so it is left out unless the person wants it."""
+    typed = [s for s in steps if s.text]
+    if not typed:
+        return True
+    print(f"[record] {len(typed)} steps contain text you typed. Shepherd does not need it, "
+          "and data/routines.json is shared through git.")
+    try:
+        return input("Save the typed text too? [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
 
 
 def main() -> None:
@@ -231,11 +254,14 @@ def main() -> None:
 
     if attach_url:
         try:
-            from dashboard.forwarder import start_forwarding, start_intent_polling
+            from dashboard.forwarder import (
+                start_control_polling, start_forwarding, start_intent_polling,
+            )
             start_forwarding(attach_url)
             # Pull goals submitted from the frontend (POST /api/intent) into this
             # agent's queue — the reverse channel for separately-running agents.
             start_intent_polling(attach_url, remote_intents)
+            start_control_polling(attach_url, engine, remote_intents)
             print(f"[backend] streaming to backend at {attach_url}\n")
         except Exception as e:
             print(f"[backend] Could not attach to backend: {e}")
@@ -264,28 +290,21 @@ def main() -> None:
         except Exception as e:
             print(f"[relay] Could not start: {e}")
 
-    # ── Durable run ledger: detect + resume any run orphaned by a crash ───────
-    # Each run is durably checkpointed milestone by milestone (off the click path).
-    # If the process died mid-run, the ledger is left "running"; on this boot we
-    # detect that and re-dispatch the task so a crash never silently abandons work.
+    # ── Off-path recorders: semantic recall of past runs, ledger of live ones ──
     try:
         from services import run_memory
         run_memory.install()   # cross-run semantic recall: index every completed run
     except Exception as e:
         print(f"[run_memory] install skipped (non-fatal): {e}")
 
+    interrupted: list[dict] = []
     try:
         from services import agentspan_durable
         agentspan_durable.install()
-        for led in agentspan_durable.resume_incomplete():
-            goal = led.get("goal") or ""
-            print(f"[durable] Interrupted run {led.get('run_id')} detected at "
-                  f"milestone {led.get('done', 0)}/{led.get('total', 0)} — "
-                  f"re-dispatching: {goal}")
-            if goal and not listen:
-                remote_intents.put(goal)
+        interrupted = agentspan_durable.resume_incomplete()
+        _report_interrupted_runs(interrupted)
     except Exception as e:
-        print(f"[durable] resume skipped (non-fatal): {e}")
+        print(f"[durable] check for interrupted runs skipped (non-fatal): {e}")
 
     # ── Orchestrated mode: many agents at once (ENABLE_ORCHESTRATOR) ──────────
     # Instead of the serial single-agent loop below, hand every goal to the
@@ -294,7 +313,8 @@ def main() -> None:
     # share the one desktop; Browserbase agents run in parallel cloud windows.
     from orchestrator.config import ENABLE_ORCHESTRATOR, DEFAULT_SURFACE_KIND
     if ENABLE_ORCHESTRATOR:
-        _run_orchestrated(coords, telemetry, remote_intents, listen, DEFAULT_SURFACE_KIND)
+        _run_orchestrated(engine, coords, telemetry, remote_intents, listen,
+                          DEFAULT_SURFACE_KIND, interrupted)
         return
 
     # ── Main loop ─────────────────────────────────────────────────────────────
@@ -319,7 +339,7 @@ def main() -> None:
     if not listen:
         print("Type a goal at the prompt, or send one from the frontend. Ctrl-C to quit.")
         threading.Thread(
-            target=_stdin_producer, args=(engine, remote_intents, idle), daemon=True
+            target=_stdin_producer, args=(engine, remote_intents, idle, interrupted), daemon=True
         ).start()
 
     while True:
@@ -347,6 +367,7 @@ def main() -> None:
             # ── New task — discard any suspended state ────────────────────
             engine._suspended_task = None
             idle.clear()   # a run is starting → pause the CLI prompt
+            engine.clear_halt()
 
             intent = Intent(raw_text=raw, timestamp=time.time())
             event_bus.emit("intent.received", {"raw_text": intent.raw_text, "source": intent.source})
@@ -374,6 +395,8 @@ def main() -> None:
             # ── AUTONOMOUS mode — prefer a saved WORKFLOW, else free-form Agent S goal
             if effective_mode == "AUTONOMOUS":
                 plan = router.resolve_plan(intent, mode="AUTONOMOUS")
+                if _halted_while_routing(engine):
+                    continue
                 event_bus.emit("plan.resolved", {
                     "kind": plan.kind, "target": plan.target,
                     "confidence": plan.confidence, "source": plan.source,
@@ -427,6 +450,8 @@ def main() -> None:
                 continue
 
             plan = router.resolve_plan(intent, mode=effective_mode)
+            if _halted_while_routing(engine):
+                continue
             event_bus.emit("plan.resolved", {
                 "kind": plan.kind, "target": plan.target,
                 "confidence": plan.confidence, "source": plan.source,
@@ -519,7 +544,8 @@ def main() -> None:
 _listen_mode = False  # set True by --listen; keeps the agent serving across goals
 
 
-def _run_orchestrated(coords, telemetry, remote_intents, listen, default_kind) -> None:
+def _run_orchestrated(engine, coords, telemetry, remote_intents, listen, default_kind,
+                      interrupted) -> None:
     """Multi-agent loop: every goal becomes its own agent worker, all serialized
     through the ActionArbiter. Goals can carry a surface prefix to pick the lane:
         'browser: find the cheapest flight to NYC'   → a Browserbase agent
@@ -531,6 +557,9 @@ def _run_orchestrated(coords, telemetry, remote_intents, listen, default_kind) -
         on_event=lambda t, d: event_bus.emit(t, d),
         telemetry=telemetry, coords=coords,
     )
+    # Goals run on the orchestrator's own engines, not on this one. A stop sent to this
+    # one (by the Command Center or a separate backend) means "stop everything".
+    engine.request_halt = orch.halt_all
     # Let the dashboard's fleet endpoints reach this orchestrator.
     try:
         from dashboard.server import register_orchestrator
@@ -599,6 +628,10 @@ def _run_orchestrated(coords, telemetry, remote_intents, listen, default_kind) -
             except KeyboardInterrupt:
                 print("\n[shepherd] Bye."); return
 
+    try:
+        _ask_about_interrupted_runs(interrupted, _dispatch)
+    except (EOFError, KeyboardInterrupt):
+        print("\n[shepherd] Bye."); return
     while True:
         try:
             line = input("Goal → ").strip()
@@ -606,6 +639,43 @@ def _run_orchestrated(coords, telemetry, remote_intents, listen, default_kind) -
             print("\n[shepherd] Bye."); return
         if line:
             _dispatch(line)
+
+
+def _report_interrupted_runs(runs: list[dict]) -> None:
+    for led in runs:
+        print(f"[durable] A crash cut this run off after {led.get('done', 0)} finished "
+              f"steps: {led.get('goal')}")
+        event_bus.emit("run.interrupted", {
+            k: led.get(k) for k in ("run_id", "goal", "done", "total")})
+    if runs:
+        print("[durable] Nothing is run again unless you ask for it.")
+
+
+def _ask_about_interrupted_runs(runs: list[dict], submit) -> None:
+    """Run a cut-off goal again only if the person at the terminal says so. It starts
+    from step one, and what it already did may not bear repeating."""
+    if not runs or sys.stdin is None or not sys.stdin.isatty():
+        return
+    for led in runs:
+        goal = led.get("goal")
+        if not goal:
+            continue
+        print(f"\nInterrupted: {goal}\nRunning it again starts from the first step, so "
+              "anything it already sent, bought or submitted could happen twice.")
+        if input("Run it again? [y/N] ").strip().lower() in ("y", "yes"):
+            submit(goal)
+
+
+def _halted_while_routing(engine) -> bool:
+    """Choosing what to run can take a model call; a stop during it cancels the goal."""
+    if not engine.halt_requested():
+        return False
+    print("[shepherd] Stopped before anything ran.\n")
+    event_bus.emit("execution.complete", {
+        "run_id": None, "status": "aborted", "steps_completed": 0, "duration_ms": 0,
+        "response": "Stopped before anything ran.",
+    })
+    return True
 
 
 def _port_in_use(port: int, host: str = "127.0.0.1") -> bool:
@@ -656,7 +726,7 @@ def _after_run(engine, telemetry, memory, result, confidence: float) -> None:
                 "error": result.error,
                 "steps_completed": result.steps_completed,
                 "duration_ms": result.duration_ms,
-                "variables": result.variables,
+                "variables": redact_variables(result.variables),
             },
             trace_id=engine.last_trace_id,
         )

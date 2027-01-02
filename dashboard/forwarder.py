@@ -9,6 +9,8 @@ enqueues (never blocks), and a daemon worker POSTs to <backend>/api/ingest.
 """
 import queue
 import threading
+import time
+import uuid
 
 from dashboard.events import event_bus
 
@@ -69,7 +71,6 @@ def start_intent_polling(backend_url: str, intent_queue, interval: float = 1.0) 
     url = backend_url.rstrip("/") + "/api/intent/next"
 
     def _poll() -> None:
-        import time
         import httpx
         with httpx.Client(timeout=5.0) as client:
             while True:
@@ -83,3 +84,50 @@ def start_intent_polling(backend_url: str, intent_queue, interval: float = 1.0) 
 
     threading.Thread(target=_poll, name="intent-poller", daemon=True).start()
     print(f"[forwarder] polling for goals ← {url}")
+
+
+_control_polling = False
+
+
+def start_control_polling(backend_url: str, engine, intent_queue,
+                          interval: float = 0.25) -> None:
+    """
+    Carry out what a human clicks on a persistent backend: approve, halt, override,
+    steer, pause. Without this the clicks end in the backend process and the agent
+    never hears about them. Idempotent.
+    """
+    global _control_polling
+    with _lock:
+        if _control_polling or not backend_url:
+            return
+        _control_polling = True
+
+    from services.relay_client import RelayClient
+    apply = RelayClient(engine, intent_queue)._apply_command
+    url = backend_url.rstrip("/") + "/api/control/next"
+    agent = uuid.uuid4().hex
+
+    def _poll() -> None:
+        import httpx
+        reachable = True
+        with httpx.Client(timeout=5.0) as client:
+            while True:
+                try:
+                    r = client.get(url, params={"agent": agent})
+                    r.raise_for_status()
+                    commands = r.json()["commands"]
+                    reachable = True
+                except Exception as e:
+                    if reachable:
+                        print(f"[forwarder] Halt and Approve from the dashboard are not "
+                              f"reaching this agent: {e}")
+                    reachable, commands = False, []
+                for c in commands:
+                    try:
+                        apply(c.get("command"), c.get("payload") or {})
+                    except Exception as e:
+                        print(f"[forwarder] command {c.get('command')!r} failed: {e}")
+                time.sleep(interval)
+
+    threading.Thread(target=_poll, name="control-poller", daemon=True).start()
+    print(f"[forwarder] taking halt/approve/steer from {url}")

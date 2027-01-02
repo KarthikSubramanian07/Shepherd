@@ -17,9 +17,11 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 import config as _cfg
 from config import DASHBOARD_PORT
+from dashboard.agent_link import agent_link
 from dashboard.events import event_bus
 from dashboard import fleet_trace as _fleet_trace
 from dashboard.deepgram_routes import router as deepgram_router
+from dashboard.request_guard import LOCAL_ORIGIN_RE, RequestGuard
 
 # Wire up per-agent trace accumulation for the Fleet view so it captures
 # events as soon as the event_bus is active (before any orchestrator runs).
@@ -64,8 +66,9 @@ def _create_intervention(data: dict) -> None:
 
     _interventions.append({
         "id": f"iv-{_intervention_counter}",
-        "runId": _state.get("run_id") or "",
-        "agentId": "shepherd-agent",
+        "approvalId": data.get("approval_id") or "",
+        "runId": data.get("run_id") or _state.get("run_id") or "",
+        "agentId": data.get("agent_id") or "shepherd-agent",
         "routineId": _state.get("routine_id") or "",
         "stepId": f"step-{step_index}",
         "detection": {
@@ -183,8 +186,11 @@ def _ts_iso(v) -> str | None:
         return None
 
 
-def _run_status(steps: list) -> str:
-    for s in steps:
+def _run_status(run: dict) -> str:
+    status = run.get("status")
+    if status:
+        return "aborted" if status == "suspended" else status
+    for s in run.get("steps", []):      # stored before the outcome was
         if s.get("status") == "halted":
             return "aborted"
         if s.get("status") == "failed":
@@ -193,7 +199,6 @@ def _run_status(steps: list) -> str:
 
 
 def _run_summary(r: dict) -> dict:
-    steps = r.get("steps", [])
     routine_id = r.get("routine_id", "")
     routine_name = routine_id
     try:
@@ -208,7 +213,7 @@ def _run_summary(r: dict) -> dict:
         "routineName": routine_name,
         "agentId": "shepherd-agent",
         "agentName": "Shepherd",
-        "status": _run_status(steps),
+        "status": _run_status(r),
         "startedAt": _ts_iso(r.get("started_at")) or datetime.utcnow().isoformat() + "Z",
         "endedAt": _ts_iso(r.get("ended_at")),
         "confidence": r.get("confidence", 1.0),
@@ -239,10 +244,17 @@ _cors_extra = [o.strip() for o in os.getenv("CORS_ALLOW_ORIGINS", "").split(",")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_extra,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_origin_regex=LOCAL_ORIGIN_RE,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+# Added last, so it runs first.
+app.add_middleware(
+    RequestGuard,
+    allowed_origins=_cors_extra,
+    allowed_hosts=[h.strip() for h in os.getenv("DASHBOARD_ALLOWED_HOSTS", "").split(",")
+                   if h.strip()],
 )
 app.include_router(deepgram_router)
 
@@ -282,19 +294,22 @@ def _track_state(message: dict) -> None:
     elif t == "step.start":
         _state["step_index"] = d.get("index")
     elif t in ("execution.complete", "execution.halted"):
-        _state.update(status="halted" if t == "execution.halted" else "idle",
-                      step_index=None)
+        # A suspended run ends with execution.complete too, but it waits to be resumed.
+        halted = t == "execution.halted" or d.get("status") == "suspended"
+        _state.update(status="halted" if halted else "idle", step_index=None)
     elif t == "monitor.alert":
         _state["status"] = "halted"
         _create_intervention(d)
     elif t == "monitor.decision":
         if d.get("decision") != "halt":
             _state["status"] = "running"
-        # Resolve the most recent pending intervention
+        # Resolve the question it answers (agents from before ids: the latest one)
+        approval_id = d.get("approval_id")
         for iv in reversed(_interventions):
-            if iv["status"] == "pending":
+            if iv["status"] == "pending" and approval_id in (None, iv["approvalId"]):
                 iv["status"] = "resolved"
-                iv["resolution"] = "approved" if d.get("decision") == "approve" else "rejected"
+                iv["resolution"] = {"approve": "approved", "override": "provided_input"}.get(
+                    d.get("decision"), "rejected")
                 iv["resolvedAt"] = datetime.utcnow().isoformat() + "Z"
                 break
     elif t == "workflow.start":
@@ -401,31 +416,72 @@ async def get_routine_info(routine_id: str) -> JSONResponse:
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+def _answer(decision: str, instruction: str = "", flag: str = "one_off",
+            approval_id: str = "") -> JSONResponse | None:
+    """Hand a human's answer to the agent waiting for it. None when it was delivered,
+    otherwise the error to return."""
+    from engine.approvals import set_decision, set_override
+    if decision == "override":
+        delivered = set_override(instruction, flag, approval_id)
+    else:
+        delivered = set_decision(decision, approval_id)
+    if delivered or (decision == "halt" and not approval_id and _stop_runs()):
+        return None
+    # Not in this process: pass it on to agents that attached from their own.
+    if not approval_id and decision != "halt":
+        open_ids = [iv["approvalId"] for iv in _interventions if iv["status"] == "pending"]
+        approval_id = open_ids[0] if len(open_ids) == 1 else ""
+    if (approval_id or decision == "halt") and agent_link.send(decision, {
+            "approval_id": approval_id, "instruction": instruction, "flag": flag}):
+        return None
+    return JSONResponse({"ok": False, "error": "no agent is waiting for this answer"},
+                        status_code=409)
+
+
 @app.post("/api/control/{decision}")
 async def control_decision(decision: str, request: Request) -> JSONResponse:
-    """approve | halt | override — override body:
-       {"instruction": "...", "flag": "one_off" | "save_as_rule"}
+    """approve | halt | override — body (required for override only):
+       {"approval_id": "...", "instruction": "...", "flag": "one_off" | "save_as_rule"}
+
+       approval_id comes from the monitor.alert event and says which question is being
+       answered. Without it an approve/override is accepted only while exactly one
+       agent is waiting, and a halt stops everything.
 
        flag is the teaching gate: save_as_rule bakes the resolution into the
        workflow as a conditional clause; one_off applies it for this run only.
     """
-    from engine.approvals import set_decision, set_override
-    if decision == "override":
-        try:
-            body = await request.json()
-            instruction = (body.get("instruction") or "").strip()
-            flag = (body.get("flag") or "one_off").strip()
-        except Exception:
-            instruction, flag = "", "one_off"
-        if instruction:
-            set_override(instruction, flag)
-        else:
-            set_decision("approve")
-    elif decision in ("approve", "halt"):
-        set_decision(decision)
-    else:
+    if decision not in ("approve", "halt", "override"):
         return JSONResponse({"error": "invalid decision"}, status_code=400)
-    return JSONResponse({"ok": True, "decision": decision})
+    try:
+        body = json.loads(await request.body() or b"{}")
+        instruction = (body.get("instruction") or "").strip()
+        flag = (body.get("flag") or "one_off").strip()
+        approval_id = (body.get("approval_id") or "").strip()
+    except (ValueError, AttributeError):
+        # A halt must work however badly it is asked for.
+        if decision != "halt":
+            return JSONResponse({"error": "invalid body"}, status_code=400)
+        instruction, flag, approval_id = "", "one_off", ""
+    if decision == "override" and not instruction:
+        decision = "approve"
+    refused = _answer(decision, instruction, flag, approval_id)
+    return refused or JSONResponse({"ok": True, "decision": decision})
+
+
+@app.get("/api/control/next")
+async def next_commands(agent: str) -> JSONResponse:
+    """A separately-running agent polls this for approvals, stops and steers."""
+    return JSONResponse({"commands": agent_link.poll(agent)})
+
+
+def _forward(command: str, payload: dict) -> JSONResponse:
+    """Pass a command to the one agent running in another process."""
+    if agent_link.send(command, payload, only_one=True):
+        return JSONResponse({"ok": True})
+    n = agent_link.attached()
+    return JSONResponse(
+        {"ok": False, "error": f"{n} agents attached; cannot tell which one is meant" if n
+         else "no agent is attached"}, status_code=409)
 
 
 @app.post("/api/workflow/{action}")
@@ -446,6 +502,13 @@ async def workflow_control_action(action: str, request: Request) -> JSONResponse
     /api/screenshot) and steer the traversal of the operated machine.
     """
     from engine import workflow_control
+    if (_engine_ref is None and _orchestrator is None
+            and action in ("pause", "resume", "intervene", "finalize")):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        return _forward(f"workflow.{action}", body if isinstance(body, dict) else {})
     if action == "pause":
         workflow_control.request_pause()
         return JSONResponse({"ok": True, "paused": True})
@@ -677,8 +740,8 @@ async def integrations() -> JSONResponse:
         s = agentspan_durable.stats()
         out.append(_ok("Agentspan durable", "reliability",
                        "active" if s.get("available") else "off",
-                       f"{s.get('runs_tracked', 0)} runs checkpointed; crash-resume" if s.get("available")
-                       else "Redis needed for crash-resume"))
+                       f"{s.get('runs_tracked', 0)} runs checkpointed; crashes noticed" if s.get("available")
+                       else "Redis needed to notice crashed runs"))
     except Exception:
         out.append(_ok("Agentspan durable", "reliability", "off", "unavailable"))
 
@@ -737,6 +800,7 @@ async def set_mode(mode: str) -> JSONResponse:
     _cfg._runtime_mode = mode
     _state["mode"] = mode
     event_bus.emit("mode.changed", {"mode": mode})
+    agent_link.send("mode", {"mode": mode})
     return JSONResponse({"ok": True, "mode": mode})
 
 
@@ -850,12 +914,11 @@ async def verify_audit() -> JSONResponse:
 
 @app.get("/api/policy")
 async def get_policy() -> JSONResponse:
-    """Return the current governance policy rules (from data/policy.yaml)."""
+    """Return the governance policy rules in force (POLICY_PATH, data/policy.yaml)."""
     try:
         import yaml
-        from pathlib import Path
-        raw = Path("data/policy.yaml").read_text()
-        return JSONResponse(yaml.safe_load(raw))
+        from services.policy_engine import _POLICY_PATH
+        return JSONResponse(yaml.safe_load(_POLICY_PATH.read_text()))
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
@@ -883,23 +946,31 @@ async def resolve_intervention(intervention_id: str, request: Request) -> JSONRe
     if iv is None:
         return JSONResponse({"error": "not found"}, status_code=404)
     try:
-        body = await request.json()
-        resolution = body.get("resolution", "approved")
-    except Exception:
-        resolution = "approved"
+        body = json.loads(await request.body())
+        resolution, note = body.get("resolution"), (body.get("note") or "").strip()
+    except (ValueError, AttributeError):
+        return JSONResponse({"error": "invalid body"}, status_code=400)
+    if resolution not in ("approved", "rejected", "provided_input"):
+        return JSONResponse({"error": "resolution must be approved, rejected or "
+                                      "provided_input"}, status_code=400)
+    if resolution == "provided_input" and not note:
+        return JSONResponse({"error": "provided_input needs a note"}, status_code=400)
+    if iv["status"] != "pending":
+        return JSONResponse({"error": "already resolved"}, status_code=409)
 
-    from engine.approvals import set_decision
-    if resolution == "rejected":
-        set_decision("halt")
-    else:
-        set_decision("approve")
+    decision = {"approved": "approve", "rejected": "halt",
+                "provided_input": "override"}[resolution]
+    refused = _answer(decision, instruction=note, approval_id=iv["approvalId"])
+    if refused:
+        iv["status"] = "dismissed"     # the agent that asked is gone
+        return refused
 
     iv["status"] = "resolved"
     iv["resolution"] = resolution
     iv["resolvedBy"] = "dashboard"
     iv["resolvedAt"] = datetime.utcnow().isoformat() + "Z"
-    if isinstance(body, dict) and body.get("note"):
-        iv["note"] = body["note"]
+    if note:
+        iv["note"] = note
     return JSONResponse(iv)
 
 
@@ -1080,9 +1151,7 @@ async def next_intent() -> JSONResponse:
 
 @app.post("/api/steer")
 async def steer_task(request: Request) -> JSONResponse:
-    """Steer a running/suspended autonomous task (all-in-one mode)."""
-    if _engine_ref is None:
-        return JSONResponse({"error": "no engine registered"}, status_code=503)
+    """Steer a running/suspended autonomous task."""
     try:
         body = await request.json()
         text = (body.get("text") or "").strip()
@@ -1091,6 +1160,8 @@ async def steer_task(request: Request) -> JSONResponse:
         text, remember = "", True
     if not text:
         return JSONResponse({"error": "text required"}, status_code=400)
+    if _engine_ref is None:
+        return _forward("steer", {"text": text, "remember": remember})
 
     # Atomically capture the suspended task reference to avoid TOCTOU race
     # (main loop thread may clear _suspended_task between check and access).
@@ -1130,6 +1201,10 @@ async def new_task(request: Request) -> JSONResponse:
     if not text:
         return JSONResponse({"error": "text required"}, status_code=400)
 
+    # One command, so the stop cannot overtake the new goal and cancel it.
+    if _intent_queue is None and agent_link.send("new_task", {"text": text}, only_one=True):
+        return JSONResponse({"ok": True, "action": "new_task", "text": text})
+
     # Halt any running task
     if _engine_ref is not None:
         try:
@@ -1146,24 +1221,24 @@ async def new_task(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "action": "new_task", "text": text})
 
 
+def _stop_runs() -> bool:
+    """Stop whatever is running in this process. False when nothing can be stopped."""
+    halted = False
+    if _engine_ref is not None:
+        _engine_ref.request_halt()
+        halted = True
+    if _orchestrator is not None:
+        _orchestrator.halt_all()
+        halted = True
+    return halted
+
+
 @app.post("/api/halt")
 async def halt_task() -> JSONResponse:
     """Stop the current run — used by the overlay HUD's Stop button. Halts the
-    in-process engine (and the whole fleet if the orchestrator is running)."""
-    halted = False
-    if _engine_ref is not None:
-        try:
-            _engine_ref.request_halt()
-            halted = True
-        except Exception:
-            pass
-    if _orchestrator is not None:
-        try:
-            _orchestrator.halt_all()
-            halted = True
-        except Exception:
-            pass
-    return JSONResponse({"ok": halted})
+    in-process engine (and the whole fleet if the orchestrator is running), or every
+    attached agent when they run in their own processes."""
+    return _answer("halt") or JSONResponse({"ok": True})
 
 
 def start_dashboard() -> None:

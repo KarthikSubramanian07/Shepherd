@@ -33,6 +33,8 @@ export interface RemoteOption {
 }
 
 export interface RemoteBlock {
+  /** Names the question a pending gate is asking; send it back with the answer. */
+  approvalId?: string | null;
   type?: string | null;
   stepIndex: number | null;
   verdict?: string | null;

@@ -310,7 +310,7 @@ run inside it. The guard wraps the whole batch — which starts with
 Solo runs pass no guard → a no-op, so single-agent behavior is unchanged.
 
 **Oversight under concurrency.** `telemetry/audit_log.py` serializes appends
-under a lock with a cached chain head and tags each entry with `agent_id` — one
+under a lock shared by threads and processes and tags each entry with `agent_id` — one
 global tamper-evident chain across the whole fleet. The policy engine is
 stateless and reused per agent.
 

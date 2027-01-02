@@ -7,6 +7,8 @@ from typing import Optional
 
 from opentelemetry.trace import format_span_id
 
+from telemetry.redact import redact_code
+
 try:
     from openinference.instrumentation._attributes import (
         get_llm_attributes,
@@ -142,6 +144,10 @@ def apply_llm_plan_span(
     tools: Optional[str] = None,
 ) -> None:
     """agent_s.plan → LLM span with chat I/O visible in Phoenix."""
+    if code:
+        # An action turn's response is the code itself, sometimes before clean-up.
+        response = redact_code(response)
+        code = redact_code(code)
     out = trunc(response) or trunc(code) or outcome or "(no llm text captured)"
     _set_io(span, instruction, out)
 
@@ -190,6 +196,7 @@ def apply_tool_act_span(
     the span output semantically judgeable (e.g. plan-adherence evals) instead of
     an opaque "Executed click" on bare coordinates.
     """
+    code = redact_code(code)
     tool_name = (tools.split(",")[0].strip() if tools else "pyautogui")
     intent_txt = " ".join(str(intent).split())[:200] if intent else ""
     summary = f"Executed {tool_name}"

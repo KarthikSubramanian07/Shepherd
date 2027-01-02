@@ -18,6 +18,7 @@ class EventBus:
         self._lock   = threading.Lock()
         self._history: deque[dict] = deque(maxlen=_MAX_HISTORY)
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._reported: set[tuple] = set()
 
     def set_async_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         """Called once by the dashboard server after its event loop starts."""
@@ -48,8 +49,8 @@ class EventBus:
             if not asyncio.iscoroutinefunction(fn):
                 try:
                     fn(message)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._report(fn, event_type, e)
         if self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._broadcast(message), self._loop)
 
@@ -60,8 +61,17 @@ class EventBus:
             if asyncio.iscoroutinefunction(fn):
                 try:
                     await fn(message)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self._report(fn, message["type"], e)
+
+    def _report(self, fn: Callable, event_type: str, e: Exception) -> None:
+        """A broken subscriber must not stop the run, but it must not be silent either.
+        Said once per subscriber, event and kind of error, since events come in bursts."""
+        name = f"{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', fn)}"
+        key = (name, event_type, type(e))
+        if key not in self._reported:
+            self._reported.add(key)
+            print(f"[events] {name} failed on {event_type}: {e!r}")
 
     def get_history(self) -> list[dict]:
         return list(self._history)

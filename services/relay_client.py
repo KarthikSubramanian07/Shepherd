@@ -179,13 +179,18 @@ class RelayClient:
     def _apply_command(self, command: Optional[str], payload: dict) -> None:
         from engine.approvals import set_decision, set_override
 
+        # Set when the human answered one specific question; absent from older UIs.
+        approval_id = payload.get("approval_id") or ""
+
         if command == "intent":
             text = (payload.get("text") or "").strip()
             if text:
                 self._remote_intents.put(text)
                 event_bus.emit("remote.intent", {"text": text, "source": "command-center"})
         elif command == "approve":
-            set_decision("approve")
+            set_decision("approve", approval_id)
+        elif command == "halt" and approval_id:
+            set_decision("halt", approval_id)
         elif command in ("halt", "stop"):
             # Resolve a pending approval gate AND arm the boundary halt flag, so
             # this works whether the agent is blocked at a monitor gate or mid-run.
@@ -210,9 +215,9 @@ class RelayClient:
         elif command == "override":
             instruction = (payload.get("instruction") or "").strip()
             if instruction:
-                set_override(instruction)
+                set_override(instruction, payload.get("flag") or "one_off", approval_id)
             else:
-                set_decision("approve")
+                set_decision("approve", approval_id)
         elif command == "mode":
             mode = (payload.get("mode") or "").upper()
             if mode in ("LIVE", "LOCKED", "AUTONOMOUS"):

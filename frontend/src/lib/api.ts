@@ -232,10 +232,17 @@ export const api = {
   // Control
   setMode: (mode: string) =>
     http<ModeResult>(`/mode/${mode}`, { method: "POST" }),
-  approveStep: () =>
-    http<{ ok: boolean }>("/control/approve", { method: "POST" }),
-  haltExecution: () =>
-    http<{ ok: boolean }>("/control/halt", { method: "POST" }),
+  // approvalId names the question being answered (monitor.alert → approval_id).
+  approveStep: (approvalId?: string) =>
+    http<{ ok: boolean }>("/control/approve", {
+      method: "POST",
+      body: JSON.stringify({ approval_id: approvalId }),
+    }),
+  haltExecution: (approvalId?: string) =>
+    http<{ ok: boolean }>("/control/halt", {
+      method: "POST",
+      body: JSON.stringify({ approval_id: approvalId }),
+    }),
 
   // Run a goal on the local in-process agent (POST /api/intent on the backend).
   // Hits BACKEND directly so it works whether or not NEXT_PUBLIC_API_BASE is set.

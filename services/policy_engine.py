@@ -11,9 +11,16 @@ Three entry points:
   check_containment(action, target)   → {"verdict", "reason"} | None
 """
 
+import ipaddress
 import os
+import re
+import socket
+import time
+import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote, urlparse
 
 _POLICY_PATH = Path(os.getenv("POLICY_PATH", "data/policy.yaml"))
 
@@ -33,6 +40,7 @@ def _load() -> dict:
             _policy_mtime = mtime
     except FileNotFoundError:
         _policy = {}
+        _policy_mtime = 0.0      # so the same file is read again when it comes back
     except Exception as e:
         print(f"[policy] failed to load {_POLICY_PATH}: {e}")
     return _policy
@@ -112,7 +120,9 @@ def check_containment(action_type: str, target: Optional[str]) -> Optional[dict]
     # A URL target (even on an open_app step) is governed by the domain allowlist
     # below, not the app-name allowlist — otherwise an allowed host like localhost
     # gets wrongly rejected as an "app".
-    looks_like_url = ("://" in target) or ("http" in target) or ("localhost" in target)
+    # A browser treats everything it is given as one, scheme or not.
+    looks_like_url = (action_type == "browser" or "://" in target or "http" in target
+                      or "localhost" in target)
 
     if action_type == "open_app" and not looks_like_url:
         allowed = c.get("allowed_apps", [])
@@ -124,6 +134,8 @@ def check_containment(action_type: str, target: Optional[str]) -> Optional[dict]
             }
 
     if action_type in ("open_app", "browser") and looks_like_url:
+        if target.strip().lower() == "about:blank":
+            return None
         host = _url_host(target)
 
         # SSRF floor for the cloud browser: even with a permissive (empty) domain
@@ -136,6 +148,8 @@ def check_containment(action_type: str, target: Optional[str]) -> Optional[dict]
                     "verdict": "halt",
                     "reason": f"Blocked non-web scheme '{scheme}' (SSRF guard)",
                 }
+            if not host:
+                return {"verdict": "halt", "reason": f"Blocked unreadable URL '{target}'"}
             if _is_internal_host(host):
                 return {
                     "verdict": "halt",
@@ -156,22 +170,30 @@ def check_containment(action_type: str, target: Optional[str]) -> Optional[dict]
     return None
 
 
-def _url_scheme(target: str) -> Optional[str]:
-    from urllib.parse import urlparse
+def _as_browser_reads_it(target: str) -> str:
+    """Undo the spellings browsers forgive, so the check sees the host they will open:
+    tabs and newlines inside, backslashes, missing or extra slashes, no scheme."""
+    t = re.sub(r"[\t\r\n]", "", target.strip()).replace("\\", "/")
+    t = re.sub(r"^(https?):/*", r"\1://", t, flags=re.IGNORECASE)
+    # "host:8080/x" has no scheme, "file:/x" and "javascript:x" do.
+    if not re.match(r"[a-z][a-z0-9+.-]*:(?!\d)", t, re.IGNORECASE):
+        t = "http://" + t.lstrip("/")
+    return t
 
+
+def _url_scheme(target: str) -> Optional[str]:
     try:
-        return (urlparse(target).scheme or "").lower() or None
-    except Exception:
+        return urlparse(_as_browser_reads_it(target)).scheme.lower() or None
+    except ValueError:
         return None
 
 
 def _url_host(target: str) -> Optional[str]:
-    from urllib.parse import urlparse
-
     try:
-        t = target if "://" in target else f"http://{target}"
-        return (urlparse(t).hostname or "").lower() or None
-    except Exception:
+        host = unquote(urlparse(_as_browser_reads_it(target)).hostname or "")
+        # NFKC: full-width digits and dots count as plain ones in a host name.
+        return unicodedata.normalize("NFKC", host).lower().rstrip(".") or None
+    except ValueError:
         return None
 
 
@@ -180,24 +202,20 @@ def _is_internal_host(host: Optional[str]) -> bool:
     browser must never reach."""
     if not host:
         return False
-    if host in ("localhost", "metadata.google.internal") or host.endswith(
-        (".local", ".internal")
-    ):
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
         return True
-    import ipaddress
-
     try:
         ip = ipaddress.ip_address(host)
-        return (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        )
     except ValueError:
-        return False  # a normal hostname; the allowlist (if any) governs it
+        # Short and numeric forms browsers accept too: 127.1, 2130706433, 0x7f000001
+        if not re.fullmatch(r"[0-9a-fx.]+", host) or not re.match(r"\d", host.split(".")[-1]):
+            return False  # a normal hostname; the allowlist (if any) governs it
+        try:
+            ip = ipaddress.ip_address(socket.inet_aton(host))
+        except OSError:
+            return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return not ip.is_global or ip.is_multicast or ip.is_reserved
 
 
 def get_limits() -> dict:
@@ -208,3 +226,34 @@ def get_limits() -> dict:
         "max_actions_per_minute": c.get("max_actions_per_minute", 0),
         "max_steps_per_run": c.get("max_steps_per_run", 0),
     }
+
+
+@dataclass
+class LimitHit:
+    reason: str       # machine-readable, for the execution.halted event
+    message: str
+
+
+class RunLimiter:
+    """Applies get_limits() to one run. Ask exceeded() once before each action."""
+
+    def __init__(self) -> None:
+        self._limits = get_limits()
+        self._steps = 0
+        self._recent: list[float] = []
+
+    def exceeded(self) -> Optional[LimitHit]:
+        """None when the action may go ahead (and is then counted)."""
+        max_steps = self._limits["max_steps_per_run"]
+        if max_steps and self._steps >= max_steps:
+            return LimitHit("containment_step_limit",
+                            f"run exceeded max_steps_per_run={max_steps}")
+        max_apm = self._limits["max_actions_per_minute"]
+        now = time.time()
+        self._recent = [t for t in self._recent if now - t < 60]
+        if max_apm and len(self._recent) >= max_apm:
+            return LimitHit("containment_rate_limit",
+                            f"rate limit {max_apm} actions/min exceeded")
+        self._steps += 1
+        self._recent.append(now)
+        return None

@@ -485,7 +485,7 @@ class AgentSAdapter:
                 compile(code, "<agent_s_chain>", "exec")
             except SyntaxError as se:
                 print(f"[agent_s] step {step_index}: dropping un-compilable batch "
-                      f"({se.msg}): {code!r}")
+                      f"({se.msg})")
                 return None
             # Remember the literal keys/actions this turn pressed so the next turn
             # knows what it has already typed and won't overwrite a correct field.
@@ -745,7 +745,7 @@ class AgentSAdapter:
                     compile(code, "<agent_s_workflow_chain>", "exec")
                 except SyntaxError as se:
                     print(f"[agent_s] workflow step {step_no}: dropping un-compilable "
-                          f"batch ({se.msg}): {code!r}")
+                          f"batch ({se.msg})")
                     return AutonomousStepResult(outcome="wait", raw=self.last_reasoning or None,
                                                 next="SAME", branch=branch,
                                                 extracted=extracted, completed=completed)

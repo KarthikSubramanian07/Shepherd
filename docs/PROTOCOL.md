@@ -239,7 +239,7 @@ The coordinator stores only the latest frame per agent. It forwards frames only 
 | Command | Payload | Description |
 |---------|---------|-------------|
 | `intent` | `{ "text": "..." }` | Submit a natural-language intent for the agent to execute |
-| `approve` | `{}` | Approve a pending safety gate (resume blocked execution) |
+| `approve` | `{"approval_id": "..."}` | Approve a pending safety gate (resume blocked execution). `approval_id` is the `approvalId` of the block being answered; without it the command only works while a single question is open |
 | `halt` | `{}` | Halt execution (resolves pending gate + arms halt flag) |
 | `override` | `{ "instruction": "..." }` | Override a safety gate with a custom instruction |
 | `mode` | `{ "mode": "LIVE" \| "LOCKED" }` | Switch the agent's execution mode |
@@ -392,6 +392,9 @@ The coordinator validates that the UI can "see" the target agent (same session c
 
 ## HTTP API
 
+When `COORDINATOR_TOKEN` is set, every route except `/` and `/api/health` needs it, as
+`?token=<secret>` or `Authorization: Bearer <secret>`, and answers `401` without it.
+
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/` | Human-readable status page |
@@ -435,6 +438,7 @@ The coordinator validates that the UI can "see" the target agent (same session c
   "trigger": "planted_trigger",
   "reason": "Credential keyword detected",
   "suggestions": [{"label": "Skip", "action": "approve"}],
+  "approvalId": "string — send back with the answer",
   "workflow": false,
   "nodeKey": null,
   "label": null,

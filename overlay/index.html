@@ -211,8 +211,9 @@
             break;
           case "execution.complete": {
             const ok = d.status === "completed";
-            add(ok ? "done" : "err", ok ? "✓ done" : "✗ failed", d.response || d.status || "");
-            setStatus(ok ? "completed" : "failed", false);
+            const stopped = d.status === "aborted" || d.status === "suspended";
+            add(ok ? "done" : "err", ok ? "✓ done" : stopped ? "■ stopped" : "✗ failed", d.response || d.status || "");
+            setStatus(ok ? "completed" : stopped ? "stopped" : "failed", false);
             break;
           }
           case "workflow.start":
@@ -223,7 +224,7 @@
             add("step", "•", d.node_key || "");
             break;
           case "workflow.done":
-            setStatus("workflow done", false);
+            setStatus(d.status === "completed" ? "workflow done" : "workflow stopped", false);
             break;
           default:
             break; // ignore the noisy long tail

@@ -40,6 +40,9 @@ export default function InterventionsPage() {
     try {
       const updated = await api.resolveIntervention(id, resolution);
       setData(list.map((i) => (i.id === id ? updated : i)));
+    } catch {
+      // Answered elsewhere or timed out: show where it stands now.
+      await api.listInterventions().then(setData).catch(() => null);
     } finally {
       setBusy(null);
     }

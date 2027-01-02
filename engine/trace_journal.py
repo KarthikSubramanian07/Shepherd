@@ -35,6 +35,7 @@ def write(trace: RunTrace) -> None:
         "executed":      [asdict(s) for s in trace.executed],
         "interventions": [asdict(i) for i in trace.interventions],
         "deviations":    trace.deviations,
+        "intent_text":   trace.intent_text,
     }
     tmp = _path(trace.run_id) + ".tmp"
     with open(tmp, "w") as f:
@@ -58,6 +59,7 @@ def _deserialize(raw: dict) -> RunTrace:
         executed=[_build_step(s) for s in raw.get("executed", [])],
         interventions=[InterventionEvent(**i) for i in raw.get("interventions", [])],
         deviations=raw.get("deviations", []),
+        intent_text=raw.get("intent_text", ""),
     )
 
 

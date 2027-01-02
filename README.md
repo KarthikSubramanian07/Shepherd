@@ -59,8 +59,8 @@ control plane: the thing that turns "impressive demo" into "approved in prod."
 There is going to be a layer like this. Every agent that touches a real machine
 will eventually run behind one, the same way every packet eventually ran behind a
 firewall. We are building that layer to be the obvious one: local-first, model-
-agnostic, fast enough to be invisible, and honest enough that you can hand the
-audit log to a regulator. The agents get the headlines. The layer that lets them
+agnostic, fast enough to be invisible, and honest enough to
+keep a log that shows when it was altered. The agents get the headlines. The layer that lets them
 into production is the business.
 
 ---
@@ -284,13 +284,13 @@ every one degrades gracefully when its service is gone.
 
 | Layer | Status | What it is, and why the product needs it |
 |---|---|---|
-| **Simular (Agent S + SimuLang)** | Core | The execution engine, the only code that actuates. Real `gui-agents` AgentS3 (`engine/agent_s_adapter.py`): it plans each LIVE and autonomous action from a screenshot and drives the desktop via pyautogui. The cursor moving on its own is Agent S. Two Simular products composed in their intended shape: once a task is **learned**, Shepherd **graduates it into a deterministic SimuLang script** (`services/simulang_runner.py`) that replays off the accessibility tree with **zero LLM tokens per run** (compiled `.ts`, run with `npx tsx` against the real `@simular-ai/simulang-js` native runtime), with Agent S vision as the explorer and the fallback. Agent S learns; SimuLang replays cheaply and auditably. Nothing else here clicks. |
+| **Simular (Agent S + SimuLang)** | Core | The execution engine, the only code that actuates. Real `gui-agents` AgentS3 (`engine/agent_s_adapter.py`): it plans each LIVE and autonomous action from a screenshot and drives the desktop via pyautogui. The cursor moving on its own is Agent S. Two Simular products composed in their intended shape: once a task is **learned**, Shepherd **graduates it into a deterministic SimuLang script** (`services/simulang_runner.py`) that can replay off the accessibility tree with **zero LLM tokens per run** (compiled `.ts`, run with `npx tsx` against the real `@simular-ai/simulang-js` native runtime). Runs do not use the script on their own yet: a matched workflow is still driven by Agent S. Nothing else here clicks. |
 | **Anthropic / Claude** | Core | The cognitive layer. Claude is the independent **verifier** (`services/verifier.py`) and the autonomous **routine planner** (`engine/routine_planner.py`), and the model behind the **Agentspan researcher**. It can also drive milestone segmentation and the Agent S planner, but those are provider-configurable (Gemini is the default segmenter to conserve budget; the Agent S provider is set per-config). The deployability thesis (agents in health, public services, finance) rests on this oversight. |
 | **Arize Phoenix** | On by default | Not just observability, a **closed loop that improves the agent**. The base layer is real OpenTelemetry: spans on every run, plan, action, and workflow node (`routine.run → agent_s.plan → action.N`) with OpenInference I/O on LLM/TOOL spans. On top, `services/phoenix_evals.py` runs an **LLM-as-judge** over each oversight decision, **writes the score back onto the Phoenix span** (the Annotations panel), and feeds it into adaptive risk: steps the judge repeatedly calls genuine risks get **auto-promoted into the monitored set**, so Phoenix evaluation data literally changes which steps require human approval next run. `scripts/phoenix_experiment.py` produces the before/after "oversight precision" table. Off the click path; degrades to no-op spans if Phoenix is down. `./scripts/serve_phoenix.sh` → http://localhost:6006 |
 | **Redis** | On if running | Redis is the agent's **memory**, well beyond caching, all on Redis 8 vector sets (`VADD`/`VSIM`): (1) **cross-run semantic recall** (`services/run_memory.py`) embeds every finished run and, when a new goal arrives, recalls the most similar *successful* prior run **by meaning** so a reworded goal ("submit my Acme application" vs "apply to the Acme job") reuses a proven milestone chain instead of planning from scratch; (2) vector search for intent routing; (3) a semantic LLM cache that skips repeat milestone segmentation by meaning; plus agent replay memory and the adaptive-risk signal. Three distinct AI uses of the same primitive. Off the click path; every one degrades gracefully (keyword routing, fresh planning, heuristics) so the system runs fine without Redis. |
 | **Deepgram** | Key-gated | A full hands-free **voice oversight loop**, not voice-as-input bolted on. STT three ways (speak the intent, narrate per-step instructions while recording a demonstration, say "stop" to halt mid-run) AND **Aura TTS talking back**: at a high-stakes gate the agent *speaks the flagged action out loud* ("Heads up. About to send an email to an external address containing a secret. Approve, or stop?") and takes your spoken approve/stop, racing alongside the on-screen gate (halt words win, safety-first). Voice is the control plane for supervising a desktop agent eyes-free. Real `deepgram-sdk`; falls back to the on-screen gate when `DEEPGRAM_API_KEY` or audio is unavailable. |
 | **Browserbase** | Key-gated | The agent's hands on the open web, **powered by Stagehand**. `services/stagehand_web.py` drives a real Browserbase cloud Chrome by natural language (`act` / `extract` / `observe`) instead of brittle selectors (verified live: extracted a page heading in ~8s), with the raw-CDP + Playwright path as the deterministic fallback. Every URL it touches passes the same containment/SSRF guard as the desktop. And the **live cloud browser is embedded, interactive, in the Control Hub** (`debuggerFullscreenUrl`): you watch the agent work the web in real time and, on a halt, click in and take control before approving. The web is a second body under the one oversight stack. Degrades to a local value when offline/unconfigured. |
-| **Orkes / Agentspan** | Server-gated | Durability, two ways. (1) The research digression is a real Agentspan agent: `shepherd-researcher` compiles into a durable workflow on a self-hosted Agentspan server, reasons, and calls a `fetch_page` tool (Browserbase under the hood), so a flaky research step retries/replays instead of failing the run. (2) Every run is **durably checkpointed milestone by milestone** (`services/agentspan_durable.py`, off the click path): if the process is killed mid-task, the next boot detects the orphaned run and re-dispatches it instead of silently abandoning the work, with a durable record of how far it got. Reuses the Anthropic key; degrades to a direct page read when the server is unreachable and to a no-op without Redis. |
+| **Orkes / Agentspan** | Server-gated | Durability, two ways. (1) The research digression is a real Agentspan agent: `shepherd-researcher` compiles into a durable workflow on a self-hosted Agentspan server, reasons, and calls a `fetch_page` tool (Browserbase under the hood), so a flaky research step retries/replays instead of failing the run. (2) Every run is **durably checkpointed milestone by milestone** (`services/agentspan_durable.py`, off the click path): if the process is killed mid-task, the next boot reports the orphaned run, with how far it got, and asks before running it again. It would start over from the first step, and what it already sent or paid should not happen twice unasked. Reuses the Anthropic key; degrades to a direct page read when the server is unreachable and to a no-op without Redis. |
 | **ArmorIQ** | Key-gated | Intent authorization in front of the click path. At the run boundary Shepherd captures the resolved plan and ArmorIQ issues a cryptographically-signed intent token gated by an allow/deny policy derived from `data/policy.yaml`; a denial halts the run **before the first action**. Verified live: at the boundary ArmorIQ issues a real signed JWT intent token (carrying the plan hash and step proofs), confirmed end to end with a live key. No-ops cleanly when `ARMORIQ_API_KEY` is unset. |
 | **Sentry** | DSN-gated | The production reliability backbone, not just error capture. Every run is a Sentry **performance transaction** with a child span per milestone (so p95 step latency and slow-step flame views come for free), and every **halt / intervention is a structured, queryable issue**: tagged by decision / trigger / verdict, with the screenshot attached and a clickable `phoenix.trace_url`. An operator can open a dashboard filtered to `op:shepherd.run` and see halt-rate, failure-rate, and slow steps. Driven off the event stream (off the click path); a daemon-thread-safe scope and `traces_sample_rate=1.0`. No-op without `SENTRY_DSN`. |
 | **Band (band.ai)** | Off by default | A live multi-agent **oversight council**, verified end to end. On an uncertain high-stakes flag the engine (as `shepherd-monitor`, the chair) posts the action into a Band room and a panel of independent specialist agents on Band's mesh, `shepherd-security`, `shepherd-privacy`, `shepherd-destructive`, each judge it from their own lane and reply with a **VOTE**, even @mentioning each other to escalate. The chair tallies the votes (any halt wins) into the human gate. It is Band's own DevSquad / Drafter-Reviewer pattern mapped onto Shepherd's oversight: genuine N-agent deliberation, not a single call. Boundary-only, roughly 5-second round-trip against the real Agent API. Off by default: with the council unconfigured it gracefully collapses to one `shepherd-verifier`, and with Band off entirely the identical verdict comes from the in-process Claude verifier. |
@@ -330,13 +330,21 @@ containment:
 
 ## 🔗 Audit log
 
-Every action is appended to a SHA-256 hash chain. Change one byte anywhere and
-verification pinpoints the break.
+Every action, failure, halt and human decision is appended to a SHA-256 hash chain in
+`data/audit.jsonl`. Change one byte anywhere and verification pinpoints the break. The
+number of entries and the last hash are kept in a second file (`data/audit.jsonl.head`),
+so cutting entries off the end, or deleting the log, shows too.
 
 ```bash
 curl localhost:8765/api/audit/verify
 # {"valid": true, "entries": 47, "tampered_at": null, "reason": "chain intact"}
 ```
+
+What it cannot show: someone with write access to this machine can rewrite both files so
+that they match, or delete both. The chain has no secret key and nothing is sent
+elsewhere. If the log must stand up against the machine's own administrator, copy the
+head file somewhere they cannot reach, regularly, and compare. What the agent typed is
+not logged, because it can be a password.
 
 ## 🎚️ Execution modes
 
@@ -363,6 +371,8 @@ runtime override wins for the live process until changed.
 # 1. Install (Python via uv, Node for the Control Hub)
 uv sync
 cd frontend && npm install && cd ..
+#    Tesseract lets the policy gate read the screen; without it the screen rules
+#    see nothing: brew install tesseract  |  sudo apt install tesseract-ocr
 
 # 2. Configure: copy .env.example to .env. ANTHROPIC_API_KEY is the only
 #    must-have. Every other key degrades gracefully if absent.
@@ -388,6 +398,10 @@ BACKEND_URL=http://localhost:8765 uv run python main.py
 ```
 
 Open **http://localhost:3000** and speak or type an intent.
+
+The dashboard has no login, so it answers only to localhost and to pages served from
+localhost. To use it through a tunnel, see `CORS_ALLOW_ORIGINS` and
+`DASHBOARD_ALLOWED_HOSTS` in `.env.example`.
 
 ## 📊 Observability (Phoenix + Sentry)
 

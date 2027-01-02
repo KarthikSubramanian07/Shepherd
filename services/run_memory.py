@@ -117,18 +117,29 @@ def install() -> None:
         return
     try:
         from dashboard.events import event_bus
-        event_bus.subscribe(_on_event)
+        event_bus.subscribe(_on_bus_message)
         _installed = True
         print("[run_memory] cross-run recall active — similar goals reuse proven milestones.")
     except Exception as e:
         print(f"[run_memory] install non-fatal: {e}")
 
 
+def _on_bus_message(message: dict) -> None:
+    _on_event(message.get("type", ""), message.get("data") or {})
+
+
 def _on_event(event_type: str, data: dict) -> None:
     try:
         run_id = data.get("run_id") or ""
         if event_type == "execution.start":
-            _pending[run_id] = {"goal": data.get("routine_id") or "", "milestones": []}
+            _pending[run_id] = {
+                "goal": data.get("goal") or data.get("routine_id") or "", "milestones": []}
+        elif event_type == "workflow.start":
+            _pending[run_id] = {"goal": data.get("goal") or data.get("name") or "",
+                                "milestones": []}
+        elif event_type == "workflow.step":
+            if run_id in _pending and data.get("status") == "done" and data.get("label"):
+                _pending[run_id]["milestones"].append(data["label"])
         elif event_type == "task.graph.loaded":
             labels = [m.get("label") for m in (data.get("milestones") or []) if m.get("label")]
             if run_id in _pending and labels:
@@ -136,7 +147,7 @@ def _on_event(event_type: str, data: dict) -> None:
         elif event_type == "execution.complete":
             p = _pending.pop(run_id, None)
             if p and p["goal"]:
-                index_run(p["goal"], p["milestones"], "completed", run_id)
+                index_run(p["goal"], p["milestones"], data.get("status") or "completed", run_id)
         elif event_type == "execution.halted":
             _pending.pop(run_id, None)
     except Exception as e:

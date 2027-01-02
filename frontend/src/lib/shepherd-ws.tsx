@@ -14,6 +14,7 @@ export interface ShepherdEvent {
 }
 
 export interface MonitorAlert {
+  approvalId?: string;
   reason: string;
   verdict: string;
   stepIndex: number;
@@ -64,6 +65,8 @@ export interface ExecutionState {
   cloudBrowserUrl: string | null;
   /** Cross-run memory recall for the active goal (a similar prior run was found). */
   memoryRecall: { goal: string; similarity: number; milestones: string[] } | null;
+  /** Runs a crash cut off; the agent does not repeat them unless asked to. */
+  interruptedRuns: { runId: string; goal: string; done: number }[];
   /** Medium natural-language summary of the last finished run (shown to the user). */
   response: string | null;
   /** Live milestone graph that replays node-by-node as the agent runs. */
@@ -85,6 +88,7 @@ const DEFAULT_STATE: ExecutionState = {
   armoriqGate: null,
   cloudBrowserUrl: null,
   memoryRecall: null,
+  interruptedRuns: [],
   response: null,
   graphNodes: [],
   stepToNode: {},
@@ -103,6 +107,17 @@ function advanceTo(
     if (i < idx) return n.status === "pending" ? { ...n, status: "done" } : n;
     if (i === idx) return { ...n, status };
     return n;
+  });
+}
+
+/** The graph once a run is over. Only a completed run finished its remaining nodes; any
+ *  other ending marks where it stopped and leaves the steps it never reached pending. */
+function endedAt(nodes: LiveGraphNode[], runStatus: unknown): LiveGraphNode[] {
+  return nodes.map((n) => {
+    if (n.status !== "running" && n.status !== "pending") return n;
+    if (runStatus === "completed") return { ...n, status: "done" };
+    if (n.status === "pending") return n;
+    return { ...n, status: runStatus === "failed" ? "flagged" : "halted" };
   });
 }
 
@@ -210,11 +225,16 @@ function applyEvent(
     }
     case "step.complete": {
       const index = (d.index as number) ?? prev.stepIndex ?? 0;
-      const failed = (d.status as string) === "failed";
+      const ended: LiveNodeStatus =
+        d.status === "failed"
+          ? "flagged"
+          : d.status === "halted" || d.status === "blocked"
+            ? "halted"
+            : "done";
       const key = prev.stepToNode[index] ?? `step:${index}`;
       const nodes = prev.graphNodes.map((n) =>
         n.key === key
-          ? { ...n, status: (failed ? "flagged" : "done") as LiveNodeStatus }
+          ? { ...n, status: ended }
           : n,
       );
       return { ...prev, graphNodes: nodes };
@@ -222,18 +242,14 @@ function applyEvent(
     case "execution.complete":
       return {
         ...prev,
-        status: "idle",
+        status: d.status === "completed" || d.status === "failed" ? "idle" : "halted",
         stepIndex: null,
         monitorAlert: null,
         verifierResult: null,
         cloudBrowserUrl: null,
         memoryRecall: null,
         response: (d.response as string) || prev.response,
-        graphNodes: prev.graphNodes.map((n) =>
-          n.status === "running" || n.status === "pending"
-            ? { ...n, status: "done" }
-            : n,
-        ),
+        graphNodes: endedAt(prev.graphNodes, d.status),
       };
     case "execution.halted":
       return {
@@ -248,6 +264,7 @@ function applyEvent(
         ...prev,
         status: "halted",
         monitorAlert: {
+          approvalId: d.approval_id as string | undefined,
           reason: (d.reason as string) ?? "Unknown",
           verdict: (d.verdict as string) ?? "flag",
           stepIndex: (d.step_index as number) ?? prev.stepIndex ?? 0,
@@ -336,12 +353,8 @@ function applyEvent(
     case "workflow.done":
       return {
         ...prev,
-        status: (d.status as string) === "blocked" ? "halted" : "idle",
-        graphNodes: prev.graphNodes.map((n) =>
-          n.status === "running" || n.status === "pending"
-            ? { ...n, status: "done" }
-            : n,
-        ),
+        status: d.status === "completed" ? "idle" : "halted",
+        graphNodes: endedAt(prev.graphNodes, d.status),
       };
     // ── ArmorIQ pre-flight intent authorization ─────────────────────────────
     case "armoriq.authorized":
@@ -362,6 +375,19 @@ function applyEvent(
         },
       };
     // ── Cross-run memory recall ─────────────────────────────────────────────
+    case "run.interrupted":
+      return {
+        ...prev,
+        interruptedRuns: [
+          ...prev.interruptedRuns.filter((r) => r.runId !== d.run_id),
+          { runId: d.run_id as string, goal: d.goal as string, done: d.done as number },
+        ],
+      };
+    case "intent.received":
+      return {
+        ...prev,
+        interruptedRuns: prev.interruptedRuns.filter((r) => r.goal !== d.raw_text),
+      };
     case "memory.recall":
       return {
         ...prev,

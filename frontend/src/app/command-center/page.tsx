@@ -23,6 +23,15 @@ export default function CommandCenterPage() {
     [],
   );
 
+  const [dismissed, setDismissed] = useState<string[]>([]);
+  const interrupted = state.interruptedRuns.filter((r) => !dismissed.includes(r.runId));
+  const [undelivered, setUndelivered] = useState(false);
+
+  async function control(request: Promise<unknown>) {
+    setUndelivered(false);
+    await request.catch(() => setUndelivered(true));
+  }
+
   const isRunning = state.status === "running";
   const isHalted = state.status === "halted";
 
@@ -44,6 +53,39 @@ export default function CommandCenterPage() {
       />
 
       <div className="space-y-6 p-6">
+        {interrupted.map((r) => (
+          <Card key={r.runId} className="border-accent/40 p-5">
+            <div className="text-sm font-semibold text-ink">
+              A crash cut this run off after {r.done} finished{" "}
+              {r.done === 1 ? "step" : "steps"}
+            </div>
+            <p className="mt-1 break-words text-sm text-ink">{r.goal}</p>
+            <p className="mt-1 text-xs text-muted">
+              Running it again starts from the first step, so anything it already sent,
+              bought or submitted could happen twice.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setDismissed((ids) => [...ids, r.runId]);
+                  control(api.runGoal(r.goal));
+                }}
+              >
+                <Play size={12} /> Run it again
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setDismissed((ids) => [...ids, r.runId])}
+              >
+                Dismiss
+              </Button>
+            </div>
+          </Card>
+        ))}
+
         {/* Live execution card */}
         <Card className={`p-5 ${isHalted ? "border-halt/50 bg-halt/5" : isRunning ? "border-accent/40" : ""}`}>
           <div className="flex items-start justify-between gap-4">
@@ -55,7 +97,9 @@ export default function CommandCenterPage() {
               <div>
                 <div className="font-semibold text-ink">
                   {isHalted
-                    ? "Halted · the agent is waiting on you"
+                    ? state.monitorAlert
+                      ? "Halted · the agent is waiting on you"
+                      : "Stopped before finishing"
                     : isRunning
                       ? "Agent at work · watching every step"
                       : "On watch"}
@@ -178,19 +222,26 @@ export default function CommandCenterPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => api.approveStep()}
+                  onClick={() => control(api.approveStep(state.monitorAlert?.approvalId))}
                 >
                   <CheckCircle2 size={13} /> Approve
                 </Button>
                 <Button
                   size="sm"
                   variant="danger"
-                  onClick={() => api.haltExecution()}
+                  onClick={() => control(api.haltExecution(state.monitorAlert?.approvalId))}
                 >
                   <Square size={12} /> Halt
                 </Button>
               </div>
             </div>
+          )}
+
+          {undelivered && (
+            <p role="alert" className="mt-3 text-sm text-halt">
+              That did not reach an agent. The question may already be answered, or the
+              agent may have disconnected.
+            </p>
           )}
 
           {/* ArmorIQ pre-flight intent authorization · cryptographic gate before step 1 */}
@@ -258,7 +309,7 @@ export default function CommandCenterPage() {
                   Live execution path
                 </span>
                 {isRunning && (
-                  <Button size="sm" variant="danger" onClick={() => api.haltExecution()}>
+                  <Button size="sm" variant="danger" onClick={() => control(api.haltExecution())}>
                     <Square size={12} /> Stop agent
                   </Button>
                 )}
