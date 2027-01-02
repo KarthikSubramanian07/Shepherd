@@ -60,6 +60,8 @@ class Gate:
 # What happens to a step when nobody answers.
 UNANSWERED = {"flag": "approve", "halt": "halt"}
 ANSWER_WITHIN_S = 30.0
+# How the audit log words a decision.
+DECISION_STATUS = {"approve": "approved", "override": "overridden", "halt": "halted"}
 
 
 def new_approval_id(run_id: str, step_index: int) -> str:

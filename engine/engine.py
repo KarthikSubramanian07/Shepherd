@@ -219,6 +219,31 @@ class ShepherdExecutionEngine:
         """Inject a goal amendment. Consumed at the next step boundary."""
         self._steer_queue.put((text, remember))
 
+    # ── audit trail ──────────────────────────────────────────────────────────
+    def _audit(self, run_id: str, index: int, action: str, status: str,
+               started_at: Optional[float] = None, duration_ms: int = 0,
+               target: Optional[str] = None, **extra) -> None:
+        """One line in the tamper-evident log. Never what was typed: agent code can
+        hold passwords."""
+        audit_log.append(
+            run_id=run_id, step_index=index, action=action, status=status,
+            duration_ms=duration_ms, ts=started_at or time.time(), target=target,
+            extra={k: v for k, v in extra.items() if v}, agent_id=self._agent_id,
+        )
+
+    def _audit_code(self, run_id: str, index: int, code: str, status: str,
+                    started_at: float, error: str = "", target: Optional[str] = None) -> None:
+        apps, tools = summarize_agent_code(code)
+        self._audit(run_id, index, "agent_s", status, started_at,
+                    int((time.time() - started_at) * 1000), target=target,
+                    apps=apps, tools=tools, error=error)
+
+    def _halted(self, run_id: str, index: int, reason: str) -> None:
+        event_bus.emit("execution.halted", {
+            "run_id": run_id, "step_index": index, "reason": reason,
+        })
+        self._audit(run_id, index, "halt", "halted", reason=reason)
+
     def is_suspended(self) -> bool:
         """Whether a task is halted with preserved state (resumable)."""
         return self._suspended_task is not None
@@ -475,6 +500,8 @@ class ShepherdExecutionEngine:
                 "run_id": run_id, "step_index": step_index,
                 "goal": goal, "steps_completed": steps_done, **info,
             })
+            self._audit(run_id, step_index, "halt", "suspended",
+                        reason=info.get("reason", "halt_requested"))
 
         try:
             with self._telemetry.span("routine.execute", oi_kind="CHAIN") as span:
@@ -710,8 +737,10 @@ class ShepherdExecutionEngine:
                         s.set_attribute("action.agent_s", True)
                         act_status = "ok"
                         try:
+                            act_t0 = time.time()
                             self._exec_agent_code(result.code)
                             steps_done += 1
+                            self._audit_code(run_id, i, result.code, "completed", act_t0)
                         except Exception as exc:
                             # A halt (orchestrator) cancels this agent's queued
                             # surface lease, which surfaces here while we were
@@ -725,10 +754,7 @@ class ShepherdExecutionEngine:
                                     status="aborted", started_at=step_t0,
                                     duration_ms=dur_ms,
                                 ))
-                                event_bus.emit("execution.halted", {
-                                    "run_id": run_id, "step_index": i,
-                                    "reason": "halt_requested",
-                                })
+                                self._halted(run_id, i, "halt_requested")
                                 apply_tool_act_span(
                                     s, goal=goal, code=result.code,
                                     apps=apps or None, tools=tools or None,
@@ -742,6 +768,7 @@ class ShepherdExecutionEngine:
                             error = step_error
                             status = "failed"
                             print(f"[engine] autonomous step {i} failed: {step_error}")
+                            self._audit_code(run_id, i, result.code, "failed", act_t0, step_error)
                             sentry_capture(exc, tags={
                                 "routine_id": AUTONOMOUS_ROUTINE_ID,
                                 "mode": "AUTONOMOUS",
@@ -792,20 +819,18 @@ class ShepherdExecutionEngine:
                     status = "failed"
                     error = f"Step budget exhausted ({max_steps} steps)"
                     rlog.note(run_id, error)
+
+                chain_out = f"status={status}, steps={steps_done}"
+                if error:
+                    chain_out += f", error={error}"
+                apply_chain_span(span, input_text=goal, output_text=chain_out)
         except KeyboardInterrupt:
             # Ctrl-C → treat as a graceful abort: fall through to record/emit/persist
             # below so the run still shows on the frontend with what it did.
             status = "aborted"
             error = "interrupted by user (Ctrl-C)"
-            event_bus.emit("execution.halted", {
-                "run_id": run_id, "step_index": steps_done, "reason": "keyboard_interrupt",
-            })
+            self._halted(run_id, steps_done, "keyboard_interrupt")
             rlog.note(run_id, "interrupted by user (Ctrl-C)")
-
-            chain_out = f"status={status}, steps={steps_done}"
-            if error:
-                chain_out += f", error={error}"
-            apply_chain_span(span, input_text=goal, output_text=chain_out)
 
         ended_at = time.time()
         # Trail = planned steps + what the agent actually SAW each turn. The
@@ -1058,10 +1083,7 @@ class ShepherdExecutionEngine:
                         status = "aborted"
                         if self._armoriq_denial:
                             error = self._armoriq_denial
-                        event_bus.emit("execution.halted", {
-                            "run_id": run_id, "step_index": i,
-                            "reason": "armoriq_denied" if self._armoriq_denial else "halt_requested",
-                        })
+                        self._halted(run_id, i, "armoriq_denied" if self._armoriq_denial else "halt_requested")
                         break
 
                     # ── containment: steps per run, actions per minute ───────────
@@ -1070,9 +1092,7 @@ class ShepherdExecutionEngine:
                         status = "aborted"
                         error = f"Containment: {over.message}"
                         print(f"[containment] {error}")
-                        event_bus.emit("execution.halted", {
-                            "run_id": run_id, "step_index": i, "reason": over.reason,
-                        })
+                        self._halted(run_id, i, over.reason)
                         break
 
                     # ── monitor check at high-stakes + dynamically risky boundaries ─
@@ -1082,12 +1102,34 @@ class ShepherdExecutionEngine:
                         )
                         if verdict == "halt":
                             status = "aborted"
-                            event_bus.emit("execution.halted", {
-                                "run_id": run_id, "step_index": i, "reason": "monitor_halt"
-                            })
+                            self._halted(run_id, i, "monitor_halt")
+                            if self._evolution:
+                                try:
+                                    self._evolution.record_step(resolved.routine_id, StepRecord(
+                                        index=i, action=step.action, target=step.target,
+                                        status="halted", started_at=time.time(), duration_ms=0))
+                                except Exception:
+                                    pass
                             break
 
                     step_t0 = time.time()
+
+                    def record_step(rec_status, dur, err=None, dev=None) -> None:
+                        """Everything that must remember how this step ended."""
+                        record = StepRecord(
+                            index=i, action=step.action, target=step.target,
+                            status=rec_status, started_at=step_t0,
+                            duration_ms=dur, error=err, deviation=dev,
+                        )
+                        self.last_step_records.append(record)
+                        self._audit(run_id, i, step.action, rec_status, step_t0, dur,
+                                    target=step.target, deviation=dev, error=err)
+                        if self._evolution:
+                            try:
+                                self._evolution.record_step(resolved.routine_id, record)
+                            except Exception:
+                                pass
+
                     event_bus.emit("step.start", {
                         "run_id":      run_id,
                         "index":       i,
@@ -1140,9 +1182,7 @@ class ShepherdExecutionEngine:
                     # and nothing has actuated yet, so this is still a safe boundary.
                     if self._halt_flag.is_set():
                         status = "aborted"
-                        event_bus.emit("execution.halted", {
-                            "run_id": run_id, "step_index": i, "reason": "halt_requested",
-                        })
+                        self._halted(run_id, i, "halt_requested")
                         break
 
                     step_status = "completed"
@@ -1189,6 +1229,8 @@ class ShepherdExecutionEngine:
                             error       = step_error
                             status      = "failed"
                             print(f"[engine] step {i} failed: {step_error}")
+                            record_step("failed", int((time.time() - step_t0) * 1000),
+                                        step_error, deviation_desc)
                             sentry_capture(exc, tags={
                                 "routine_id": resolved.routine_id,
                                 "mode": self._mode,
@@ -1251,33 +1293,7 @@ class ShepherdExecutionEngine:
                         except Exception:
                             pass
 
-                    record = StepRecord(
-                        index=i, action=step.action, target=step.target,
-                        status=step_status, started_at=step_t0,
-                        duration_ms=dur_ms, error=step_error,
-                        deviation=deviation_desc,
-                    )
-                    self.last_step_records.append(record)
-
-                    # Tamper-evident audit trail — hash-chained JSONL
-                    audit_log.append(
-                        run_id=run_id,
-                        step_index=i,
-                        action=step.action,
-                        status=step_status,
-                        duration_ms=dur_ms,
-                        ts=step_t0,
-                        target=step.target,
-                        extra={"deviation": deviation_desc} if deviation_desc else None,
-                        agent_id=self._agent_id,
-                    )
-
-                    # Update evolution stats (non-blocking, best-effort)
-                    if self._evolution:
-                        try:
-                            self._evolution.record_step(resolved.routine_id, record)
-                        except Exception:
-                            pass
+                    record_step(step_status, dur_ms, step_error, deviation_desc)
 
                     event_bus.emit("step.complete", {
                         "run_id":     run_id,
@@ -1286,22 +1302,20 @@ class ShepherdExecutionEngine:
                         "duration_ms": dur_ms,
                         "deviation":  deviation_desc,
                     })
+
+                chain_in = routine.description
+                if variables:
+                    chain_in += "\n" + str(variables)
+                chain_out = f"status={status}, steps={steps_done}/{len(routine.steps)}"
+                if error:
+                    chain_out += f", error={error}"
+                apply_chain_span(span, input_text=chain_in, output_text=chain_out)
         except KeyboardInterrupt:
             # Ctrl-C → graceful abort: fall through to record/emit/persist below so
             # the run still appears on the frontend with what it managed to do.
             status = "aborted"
             error = "interrupted by user (Ctrl-C)"
-            event_bus.emit("execution.halted", {
-                "run_id": run_id, "step_index": steps_done, "reason": "keyboard_interrupt",
-            })
-
-            chain_in = routine.description
-            if variables:
-                chain_in += "\n" + str(variables)
-            chain_out = f"status={status}, steps={steps_done}/{len(routine.steps)}"
-            if error:
-                chain_out += f", error={error}"
-            apply_chain_span(span, input_text=chain_in, output_text=chain_out)
+            self._halted(run_id, steps_done, "keyboard_interrupt")
 
         ended_at = time.time()
         response = summarize_run(
@@ -1708,9 +1722,14 @@ class ShepherdExecutionEngine:
                             kb.update(plan.extracted)
 
                         if plan.outcome == "action" and plan.code:
+                            act_t0 = time.time()
                             try:
                                 self._exec_agent_code(plan.code)
+                                self._audit_code(run_id, step_no, plan.code, "completed",
+                                                 act_t0, target=cur.key)
                             except Exception as exc:  # noqa: BLE001
+                                self._audit_code(run_id, step_no, plan.code, "failed",
+                                                 act_t0, str(exc), target=cur.key)
                                 result_status, result_next = "blocked", "END"
                                 blocked_on = str(exc)
                                 print(f"[execute_workflow] node {cur.key} action failed: {exc}")
@@ -1800,6 +1819,8 @@ class ShepherdExecutionEngine:
         else:
             status, blocked_on = "aborted", "max steps exceeded"
 
+        if status != "completed":
+            self._audit(run_id, seq, "halt", "halted", reason=blocked_on)
         event_bus.emit("workflow.done", {
             "workflow_id": workflow.id, "status": status,
             "steps": len(path), "blocked_on": blocked_on,
@@ -2392,6 +2413,8 @@ class ShepherdExecutionEngine:
                     node_key=self._step_ms.get(index, {}).get("key", ""),
                     scenario=reason, ts=time.time(),
                 ))
+                self._audit(run_id, index, "monitor", "approved", reason=reason,
+                            decided_by="taught rule")
                 event_bus.emit("monitor.auto_resolved", {
                     "run_id": run_id, "step_index": index,
                     "trigger": step.monitor_trigger, "instruction": taught,
@@ -2421,16 +2444,21 @@ class ShepherdExecutionEngine:
                 })
                 if vr["verdict"] == "halt" and vr["confidence"] >= 0.7:
                     # Both layers agree — halt immediately, no approval gate needed
+                    self._audit(run_id, index, "monitor", "halted", reason=reason,
+                                decided_by="verifier")
                     return "halt"
                 if vr["verdict"] == "ok" and vr["confidence"] >= 0.85:
                     # Verifier is confident it's a false alarm — let it through
+                    self._audit(run_id, index, "monitor", "approved", reason=reason,
+                                decided_by="verifier")
                     return "ok"
             except Exception as ve:
                 print(f"[verifier] failed (non-fatal, keeping flag): {ve}")
 
         # Approval gate — separated so exceptions here don't silently return "ok"
         from engine.approvals import (
-            ANSWER_WITHIN_S, UNANSWERED, new_approval_id, open_gate, suggestions_for,
+            ANSWER_WITHIN_S, DECISION_STATUS, UNANSWERED, new_approval_id, open_gate,
+            suggestions_for,
         )
 
         sugg = suggestions_for(step.monitor_trigger)
@@ -2494,6 +2522,8 @@ class ShepherdExecutionEngine:
             "approval_id": approval_id, "run_id": run_id, "step_index": index,
             "decision": decision, "answered": answer is not None,
         })
+        self._audit(run_id, index, "monitor", DECISION_STATUS[decision], reason=reason,
+                    decided_by="operator" if answer else "timeout")
 
         # Arize close-the-loop: an LLM-judge scores whether this oversight call was
         # correct, writes it back to the Phoenix span, and nudges adaptive risk so

@@ -14,6 +14,9 @@ const STATUS_COLORS: Record<string, string> = {
   completed: "text-ok",
   failed: "text-halt",
   halted: "text-halt",
+  suspended: "text-halt",
+  approved: "text-ok",
+  overridden: "text-flag",
   flagged: "text-flag",
   aborted: "text-muted",
 };

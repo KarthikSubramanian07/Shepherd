@@ -32,6 +32,7 @@ from typing import Callable, Optional
 
 from shepherd_types import ExecutionResult
 from services import policy_engine
+from telemetry import audit_log
 
 _MAX_TURNS = 20
 # A single op failing (e.g. a guessed selector that doesn't match yet) must NOT
@@ -113,6 +114,8 @@ class BrowserbaseDriver:
             status, error = "failed", "ANTHROPIC_API_KEY unset — browser agent needs a planner"
         else:
             status, error, steps = self._loop(goal, run_id)
+            if status == "aborted":
+                self._audit(run_id, steps, {}, "halted", time.time(), action="halt", reason=error)
 
         ended = time.time()
         from engine.run_summary import summarize_run
@@ -167,6 +170,7 @@ class BrowserbaseDriver:
                 try:
                     self._check_page(op, run_id, steps)
                     self._exec_op(op)
+                    self._audit(run_id, steps, op, "completed", t0)
                     self._emit("step.complete", {
                         "run_id": run_id, "agent_id": self._agent_id, "index": steps,
                         "status": "completed", "duration_ms": int((time.time() - t0) * 1000),
@@ -183,6 +187,7 @@ class BrowserbaseDriver:
                     steps += 1
                     break
                 except Exception as e:  # noqa: BLE001
+                    self._audit(run_id, steps, op, "failed", t0, error=str(e).split("\n")[0][:300])
                     self._emit("step.error", {
                         "run_id": run_id, "agent_id": self._agent_id,
                         "index": steps, "error": str(e),
@@ -214,7 +219,7 @@ class BrowserbaseDriver:
             return
 
         from engine.approvals import (
-            ANSWER_WITHIN_S, UNANSWERED, new_approval_id, open_gate,
+            ANSWER_WITHIN_S, DECISION_STATUS, UNANSWERED, new_approval_id, open_gate,
         )
         verdict, reason = found["verdict"], found["reason"]
         approval_id = new_approval_id(run_id, index)
@@ -232,6 +237,9 @@ class BrowserbaseDriver:
             "approval_id": approval_id, "agent_id": self._agent_id, "run_id": run_id,
             "step_index": index, "decision": decision, "answered": answer is not None,
         })
+        self._audit(run_id, index, op, DECISION_STATUS[decision], time.time(),
+                    action="monitor", reason=reason,
+                    decided_by="operator" if answer else "timeout")
         if decision == "halt":
             raise _Halted(reason)
         if decision == "override":
@@ -436,6 +444,20 @@ class BrowserbaseDriver:
         kind = op.get("op", "?")
         tgt = op.get("url") or op.get("selector") or op.get("text") or op.get("key") or ""
         return f"{kind} {tgt}".strip()
+
+    def _audit(self, run_id: str, index: int, op: dict, status: str, started: float,
+               action: str = "", **extra) -> None:
+        # Where it acted, never what it typed: `text` can be a password.
+        kind = op.get("op", "?")
+        target = (op.get("url") or "").split("?")[0] or op.get("selector")
+        if kind == "click":
+            target = target or op.get("text")
+        elif kind == "press" and len(op.get("key", "Enter")) > 1:
+            target = op.get("key", "Enter")     # a named key, not a typed character
+        audit_log.append(
+            run_id=run_id, step_index=index, action=action or f"browser.{kind}",
+            status=status, duration_ms=int((time.time() - started) * 1000), ts=started,
+            target=target, extra=extra, agent_id=self._agent_id)
 
     def _emit(self, event_type: str, data: dict) -> None:
         if self._on_event is None:
