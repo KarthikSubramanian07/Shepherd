@@ -392,6 +392,9 @@ The coordinator validates that the UI can "see" the target agent (same session c
 
 ## HTTP API
 
+When `COORDINATOR_TOKEN` is set, every route except `/` and `/api/health` needs it, as
+`?token=<secret>` or `Authorization: Bearer <secret>`, and answers `401` without it.
+
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/` | Human-readable status page |

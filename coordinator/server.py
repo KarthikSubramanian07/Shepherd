@@ -20,14 +20,18 @@ logic and actuates nothing itself.
 """
 from __future__ import annotations
 
+import copy
 import json
+import logging
+import re
+import secrets
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -607,17 +611,19 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-if deepgram_router is not None:
-    app.include_router(deepgram_router)
+
+
+def _token_ok(token: Optional[str]) -> bool:
+    if not COORDINATOR_TOKEN:
+        return True
+    return secrets.compare_digest((token or "").encode(), COORDINATOR_TOKEN.encode())
 
 
 def _authorized(ws: WebSocket) -> bool:
-    if not COORDINATOR_TOKEN:
-        return True
-    return ws.query_params.get("token") == COORDINATOR_TOKEN
+    return _token_ok(ws.query_params.get("token"))
 
 
-def _check_http_token(request) -> Optional[JSONResponse]:
+def _check_http_token(request: Request) -> Optional[JSONResponse]:
     """Return a 401 JSONResponse if COORDINATOR_TOKEN is set and the request
     doesn't supply it (via ?token= query param or Authorization: Bearer header).
     Returns None if access is allowed."""
@@ -628,9 +634,19 @@ def _check_http_token(request) -> Optional[JSONResponse]:
         auth = request.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
             token = auth[7:]
-    if token == COORDINATOR_TOKEN:
+    if _token_ok(token):
         return None
     return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+
+def _require_token(request: Request) -> None:
+    if _check_http_token(request):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
+# Transcription spends the owner's Deepgram credit.
+if deepgram_router is not None:
+    app.include_router(deepgram_router, dependencies=[Depends(_require_token)])
 
 
 # ── HTTP ──────────────────────────────────────────────────────────────────────
@@ -656,7 +672,10 @@ async def health() -> JSONResponse:
 
 
 @app.get("/api/agents")
-async def list_agents(code: Optional[str] = None) -> JSONResponse:
+async def list_agents(request: Request, code: Optional[str] = None) -> JSONResponse:
+    denied = _check_http_token(request)
+    if denied:
+        return denied
     agents = [
         a.snapshot() for a in hub.agents.values()
         if code is None or a.code == code
@@ -665,7 +684,10 @@ async def list_agents(code: Optional[str] = None) -> JSONResponse:
 
 
 @app.get("/api/agents/{agent_id}/screen")
-async def agent_screen(agent_id: str) -> JSONResponse:
+async def agent_screen(agent_id: str, request: Request) -> JSONResponse:
+    denied = _check_http_token(request)
+    if denied:
+        return denied
     conn = hub.agents.get(agent_id)
     if not conn or not conn.last_frame:
         return JSONResponse({"error": "no frame"}, status_code=404)
@@ -891,8 +913,30 @@ async def _relay_command(ws: WebSocket, msg: dict) -> None:
         await hub.push_roster()
 
 
+class HideToken(logging.Filter):
+    """Sockets authenticate with ?token=..., and uvicorn logs the whole URL."""
+
+    _TOKEN_RE = re.compile(r"(\btoken=)[^&\s\"']+")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                self._TOKEN_RE.sub(r"\1***", a) if isinstance(a, str) else a
+                for a in record.args)
+        return True
+
+
+def _log_config() -> dict:
+    cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    cfg["filters"] = {"hide_token": {"()": HideToken}}
+    for handler in cfg["handlers"].values():
+        handler["filters"] = ["hide_token"]
+    return cfg
+
+
 def start_coordinator() -> None:
-    uvicorn.run(app, host="0.0.0.0", port=COORDINATOR_PORT, log_level="info")
+    uvicorn.run(app, host="0.0.0.0", port=COORDINATOR_PORT, log_level="info",
+                log_config=_log_config())
 
 
 if __name__ == "__main__":

@@ -74,6 +74,10 @@ echo "[start] starting frontend on :$FRONTEND_PORT..."
 PIDS+=($!)
 
 if [ "$WITH_TUNNEL" = true ]; then
+  if [ -z "${COORDINATOR_TOKEN:-}" ] && ! grep -qE '^COORDINATOR_TOKEN=.+' .env 2>/dev/null; then
+    echo "[start] WARNING: COORDINATOR_TOKEN is not set. Anyone who finds the tunnel URL can"
+    echo "[start]          watch this screen and send the agent goals. Set it in .env first."
+  fi
   echo "[start] starting Cloudflare tunnel for :$COORDINATOR_PORT..."
   PORT="$COORDINATOR_PORT" ./scripts/tunnel.sh > "$LOGDIR/tunnel.log" 2>&1 &
   PIDS+=($!)
