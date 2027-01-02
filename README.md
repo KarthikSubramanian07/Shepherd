@@ -205,7 +205,9 @@ replies with its verdict, and the engine reads it back (live round-trip verified
 If Band is offline it degrades to the identical in-process check.
 
 **Anything still flagged waits for a human**, who can approve, halt, or steer with
-a natural-language override. Saying "stop" out loud fires the same halt path. Two
+a natural-language override. If nobody answers within `APPROVAL_TIMEOUT_S` (30
+seconds), the step is not taken and the run stops. A check that could not be made, say
+because Tesseract is missing, waits for a human as well. Saying "stop" out loud fires the same halt path. Two
 demo flows ship today: a job application that halts at the credential field, and
 an email that halts before sending to an external recipient with a secret in the
 body. Both are governance moments, not form-fillers.
@@ -371,8 +373,8 @@ runtime override wins for the live process until changed.
 # 1. Install (Python via uv, Node for the Control Hub)
 uv sync
 cd frontend && npm install && cd ..
-#    Tesseract lets the policy gate read the screen; without it the screen rules
-#    see nothing: brew install tesseract  |  sudo apt install tesseract-ocr
+#    Tesseract lets the policy gate read the screen; without it every run
+#    stops and asks you first: brew install tesseract  |  sudo apt install tesseract-ocr
 
 # 2. Configure: copy .env.example to .env. ANTHROPIC_API_KEY is the only
 #    must-have. Every other key degrades gracefully if absent.

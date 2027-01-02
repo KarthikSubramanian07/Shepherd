@@ -19,6 +19,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from config import APPROVAL_TIMEOUT_S
+
 
 @dataclass
 class Answer:
@@ -57,9 +59,9 @@ class Gate:
         return self._answer
 
 
-# What happens to a step when nobody answers.
-UNANSWERED = {"flag": "approve", "halt": "halt"}
-ANSWER_WITHIN_S = 30.0
+# What happens to a step when nobody answers: it is not taken.
+UNANSWERED = "halt"
+ANSWER_WITHIN_S = APPROVAL_TIMEOUT_S
 # How the audit log words a decision.
 DECISION_STATUS = {"approve": "approved", "override": "overridden", "halt": "halted"}
 

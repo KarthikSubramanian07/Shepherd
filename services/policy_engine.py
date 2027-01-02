@@ -27,21 +27,29 @@ _POLICY_PATH = Path(os.getenv("POLICY_PATH", "data/policy.yaml"))
 # Cached policy dict — reloaded on first call or if file changes.
 _policy: dict = {}
 _policy_mtime: float = 0.0
+_policy_ok = False            # whether _policy holds rules from a file we could read
+
+UNREADABLE = "The policy file could not be read, so there are no screen rules to apply"
 
 
 def _load() -> dict:
-    global _policy, _policy_mtime
+    global _policy, _policy_mtime, _policy_ok
     try:
         mtime = _POLICY_PATH.stat().st_mtime
         if mtime != _policy_mtime:
             import yaml  # pyyaml
 
-            _policy = yaml.safe_load(_POLICY_PATH.read_text()) or {}
+            policy = yaml.safe_load(_POLICY_PATH.read_text()) or {}
+            if not isinstance(policy, dict):
+                raise ValueError("expected a mapping at the top")
+            _policy = policy
             _policy_mtime = mtime
+            _policy_ok = True
     except FileNotFoundError:
-        _policy = {}
+        _policy, _policy_ok = {}, False
         _policy_mtime = 0.0      # so the same file is read again when it comes back
     except Exception as e:
+        # After a bad edit the last rules that could be read stay in force.
         print(f"[policy] failed to load {_POLICY_PATH}: {e}")
     return _policy
 
@@ -87,9 +95,12 @@ def evaluate_trigger(trigger: str) -> dict:
 def evaluate_screen(ocr_text: str) -> Optional[dict]:
     """
     Run OCR text against screen_rules in order. Returns the first matching
-    rule's verdict/reason, or None if no rule matches.
+    rule's verdict/reason, or None if no rule matches. Without a readable policy the
+    answer is a flag marked "unchecked": no rules is not the same as no match.
     """
     p = _load()
+    if not _policy_ok:
+        return {"verdict": "flag", "reason": UNREADABLE, "unchecked": True}
     rules: list = p.get("screen_rules", [])
     text = ocr_text.lower()
 

@@ -81,6 +81,8 @@ class Settings(BaseSettings):
     # and takes a spoken approve/stop answer. Additive to the on-screen gate.
     deepgram_tts_voice: str = "aura-asteria-en"
     voice_oversight: bool = True
+    # How long a flagged step waits for a human. Without an answer the run stops.
+    approval_timeout_s: float = 30.0
 
     # ── Engine ─────────────────────────────────────────────────────────────
     # The front door for every intent. The old three-mode EXECUTION_MODE enum
@@ -250,6 +252,7 @@ DEEPGRAM_MODEL             = settings.deepgram_model
 DEEPGRAM_LANGUAGE          = settings.deepgram_language
 DEEPGRAM_TTS_VOICE         = settings.deepgram_tts_voice
 VOICE_OVERSIGHT            = settings.voice_oversight
+APPROVAL_TIMEOUT_S         = settings.approval_timeout_s
 BAND_ENABLED               = settings.band_enabled
 BAND_ROOM_ID               = settings.band_room_id
 BAND_ENGINE_API_KEY        = settings.band_engine_api_key

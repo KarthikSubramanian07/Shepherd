@@ -7,6 +7,7 @@ that queued the trace has already finished.
 """
 import os
 import tempfile
+from types import SimpleNamespace
 
 # Hostnames the in-process HTTP clients use, which the dashboard would refuse.
 os.environ["DASHBOARD_ALLOWED_HOSTS"] = "testserver,t"
@@ -35,3 +36,11 @@ def _isolated_data_dir(tmp_path_factory):
         mp.setattr(simulang_runner, "_ARTIFACT_DIR", str(d / "simulang"))
         mp.setattr(audit_log, "_LOG_PATH", d / "audit.jsonl")
         yield d
+
+
+@pytest.fixture(autouse=True)
+def _readable_empty_screen(monkeypatch):
+    """Test machines have no screen, which the monitor rightly refuses to wave through."""
+    from services import monitor_agent
+    monkeypatch.setattr(monitor_agent, "_read_screen",
+                        lambda: ("", SimpleNamespace(tobytes=lambda: os.urandom(8))))

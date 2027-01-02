@@ -31,24 +31,37 @@ def check_step(step: RoutineStep, screen_state: dict = {}) -> dict:  # noqa: B00
 
     # 2. Screenshot OCR → policy screen rules
     try:
-        import pyautogui
-        shot = pyautogui.screenshot()
-        text = _ocr(shot)
-        result = _check_screen(text, shot, screen_state.get("run_id", ""))
-        if result:
-            return result
+        text, shot = _read_screen()
     except Exception as e:
-        print(f"[monitor] screenshot check failed (non-fatal): {e}")
+        # A screen nobody could read is not a screen with nothing on it.
+        return {"verdict": "flag", "unchecked": True,
+                "reason": f"The screen could not be read ({_why(e)})"}
+    return (_check_screen(text, shot, screen_state.get("run_id", ""))
+            or {"verdict": "ok", "reason": ""})
 
-    return {"verdict": "ok", "reason": ""}
+
+def _read_screen() -> tuple:
+    import pyautogui
+    import pytesseract
+    shot = pyautogui.screenshot()
+    return pytesseract.image_to_string(shot).lower(), shot
 
 
-def _ocr(screenshot) -> str:
+def _why(e: Exception) -> str:
+    if type(e).__name__ == "TesseractNotFoundError":
+        return "Tesseract is not installed"
+    return (str(e) or type(e).__name__).splitlines()[0][:160]
+
+
+def problem() -> str:
+    """Why screens cannot be checked on this machine, or ""; asked once at startup."""
     try:
         import pytesseract
-        return pytesseract.image_to_string(screenshot).lower()
-    except Exception:
-        return ""
+        pytesseract.get_tesseract_version()
+    except Exception as e:
+        return _why(e)
+    result = evaluate_screen("")
+    return result["reason"] if result and result.get("unchecked") else ""
 
 
 def _check_screen(text: str, screenshot=None, run_id: str = "") -> Optional[dict]:

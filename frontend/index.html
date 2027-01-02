@@ -840,8 +840,7 @@ function onMonitor(d){
     });
     _approvalId = d.approval_id || '';
     $('approval').classList.add('show');
-    const defaultAct = d.verdict === 'halt' ? 'halt' : 'approve';
-    startApprovalTimer(defaultAct);
+    startApprovalTimer(d.answer_within_s || 30);
   }
 
   log('MON', d.step_index, d.reason, d.verdict === 'halt' ? 'halt' : 'flag', '');
@@ -1354,30 +1353,24 @@ function log(type, idx, desc, status, dur){
 // ── Approval timer ─────────────────────────────────────────────────────────
 let _approvalTimer   = null;
 let _approvalId      = '';     // which question the buttons answer
-let _approvalCount   = 30;
-let _approvalDefault = 'approve';
+let _approvalCount   = 0;
 
-function startApprovalTimer(defaultAct){
-  _approvalDefault = defaultAct;
-  _approvalCount   = 30;
+// Only counts down. The agent itself stops the run when nobody answers in time.
+function startApprovalTimer(seconds){
+  _approvalCount = Math.round(seconds);
   clearInterval(_approvalTimer);
   _updateCountdown();
   _approvalTimer = setInterval(() => {
     _approvalCount--;
-    if(_approvalCount <= 0){
-      clearInterval(_approvalTimer);
-      $t('approval-countdown', 'Auto-' + _approvalDefault + 'ing…');
-      sendDecision(_approvalDefault);
-      setTimeout(hideApproval, 800);
-    } else {
-      _updateCountdown();
-    }
+    if(_approvalCount <= 0) clearInterval(_approvalTimer);
+    _updateCountdown();
   }, 1000);
 }
 
 function _updateCountdown(){
-  $t('approval-countdown',
-    'Auto-' + _approvalDefault + ' in ' + _approvalCount + 's  ·  or choose:');
+  $t('approval-countdown', _approvalCount > 0
+    ? 'Stops in ' + _approvalCount + 's unless you choose:'
+    : 'No answer, stopping…');
 }
 
 function hideApproval(){

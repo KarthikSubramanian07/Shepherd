@@ -220,6 +220,11 @@ def main() -> None:
     # (screenshots show only desktop + menu bar) and silently spins on every task.
     from engine.permissions import preflight as _perm_preflight
     _perm_preflight()
+    from services.monitor_agent import problem as _monitor_problem
+    blind = _monitor_problem()
+    if blind:
+        print(f"[monitor] WARNING: the policy gate cannot check the screen: {blind}. "
+              "Every run will stop and ask you first.")
     telemetry = ShepherdTelemetry()
     memory    = ExecutionMemory()
     load_routines()          # pre-warm cache

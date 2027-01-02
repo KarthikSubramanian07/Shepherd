@@ -44,6 +44,7 @@ from shepherd_types import (
 from engine.coords import get as get_coord
 from engine.text_input import enter_text, hotkey as do_hotkey
 from engine.routines import get_routine
+from engine.agent_code import BUILTINS, INPUT_VERBS, RefusedCode, compile_agent_code
 from engine.agent_s_adapter import AgentSAdapter
 from engine.routine_planner import RoutinePlanner, normalize_open_app_step
 from engine.task_graph import TaskGraphStore, summarize, milestone_key
@@ -127,6 +128,19 @@ def activate_app(name: str, settle: float = 1.2) -> None:
     time.sleep(settle)
 
 
+def _refusal_note(refusal: str) -> str:
+    return (f"NOTHING HAPPENED: {refusal}. Use only mouse, keyboard, activate_app and "
+            "type_text calls.")
+
+
+def _activate_allowed_app(name: str, settle: float = 1.2) -> None:
+    """activate_app for model-written code: the app allowlist applies to it too."""
+    blocked = policy_engine.check_containment("open_app", str(name))
+    if blocked:
+        raise ValueError(f"[containment] {blocked['reason']}")
+    activate_app(name, settle)
+
+
 def type_text(text: str) -> None:
     """Reliable text entry — paste via clipboard instead of character-by-character.
     Cross-platform: macOS uses pbcopy + Cmd+V, Linux uses xclip + Ctrl+V."""
@@ -200,6 +214,7 @@ class ShepherdExecutionEngine:
         self._halt_flag = threading.Event()
         self._pending_override: str = ""
         self._limiter = policy_engine.RunLimiter()   # steps + actions/min, new each run
+        self._unchecked_ok = False   # a human accepted that this run cannot be checked
         self._run_variables: dict[str, str] = {}
         # Mid-run steering: operator can amend the goal while running or resume from halt
         self._steer_queue: queue.Queue[tuple[str, bool]] = queue.Queue()  # (text, remember)
@@ -456,6 +471,7 @@ class ShepherdExecutionEngine:
 
         self._pending_override = ""
         self._limiter = policy_engine.RunLimiter()
+        self._unchecked_ok = False
         event_bus.emit("execution.start", {
             "run_id":      run_id,
             "agent_id":    self._agent_id,
@@ -742,6 +758,18 @@ class ShepherdExecutionEngine:
                             self._exec_agent_code(result.code)
                             steps_done += 1
                             self._audit_code(run_id, i, result.code, "completed", act_t0)
+                        except RefusedCode as exc:
+                            # Nothing ran. Say why, so the next turn can do it differently.
+                            print(f"[engine] step {i}: {exc}")
+                            self._audit_code(run_id, i, result.code, "refused", act_t0, str(exc))
+                            self._agent_s._chain_history.append(
+                                f">>> {_refusal_note(str(exc))}")
+                            event_bus.emit("step.complete", {
+                                "run_id": run_id, "index": i, "status": "blocked",
+                                "duration_ms": int((time.time() - step_t0) * 1000),
+                                "deviation": "code_refused",
+                            })
+                            continue
                         except Exception as exc:
                             # A halt (orchestrator) cancels this agent's queued
                             # surface lease, which surfaces here while we were
@@ -923,6 +951,7 @@ class ShepherdExecutionEngine:
         self._interventions = []
         self._pending_override = ""
         self._limiter = policy_engine.RunLimiter()
+        self._unchecked_ok = False
         self._armoriq_denial = None   # set when ArmorIQ refuses the plan's intent
         self._armoriq_token = None    # signed intent token when authorized
         # Fresh Agent S trajectory per run — its reflection/trajectory state is
@@ -1546,6 +1575,7 @@ class ShepherdExecutionEngine:
         self._agent_s.reset_autonomous()
         self._pending_override = ""
         self._limiter = policy_engine.RunLimiter()
+        self._unchecked_ok = False
 
         def _emit_passed(node) -> None:
             """A milestone the agent completed *within another milestone's batch*
@@ -1695,6 +1725,16 @@ class ShepherdExecutionEngine:
                             blocked_on = "halt_requested"
                             break
                         if plan.outcome == "action" and plan.code:
+                            refusal = self._refusal(plan.code)
+                            if refusal:
+                                # Nothing ran. Say why, so the next turn can do better.
+                                print(f"[execute_workflow] node {cur.key}: {refusal}")
+                                self._audit_code(run_id, step_no, plan.code, "refused",
+                                                 time.time(), refusal, target=cur.key)
+                                instruction = f"{instruction}\n[note] {_refusal_note(refusal)}"
+                                if forward:
+                                    forward[0]["instruction"] = instruction
+                                continue
                             over = self._limiter.exceeded()
                             if over:
                                 result_status, result_next = "blocked", "END"
@@ -2023,10 +2063,23 @@ class ShepherdExecutionEngine:
             return nullcontext()
         return self._actuation_guard()
 
+    @staticmethod
+    def _refusal(code: str) -> str:
+        """Why this code will not be run, or ""."""
+        try:
+            compile_agent_code(code)
+        except RefusedCode as e:
+            return str(e)
+        except SyntaxError:
+            pass          # running it reports that
+        return ""
+
     def _exec_agent_code(self, code: str) -> None:
         """
         Execute Agent S-generated Python/pyautogui code in a restricted namespace.
-        Agent S returns strings like: "pyautogui.click(760, 300)".
+        Agent S returns strings like: "pyautogui.click(760, 300)". What the code may
+        contain is decided in engine/agent_code.py; anything else raises RefusedCode
+        before the first action.
 
         `activate_app` is exposed so the agent can deterministically bring a target
         app to the foreground (instead of gambling that a Spotlight launch took
@@ -2044,20 +2097,19 @@ class ShepherdExecutionEngine:
         utilities like ``screenshot``/``locateOnScreen``, so a stray bare call can't
         pop a modal that stalls the run.
         """
+        compiled = compile_agent_code(code)
         ns: dict = {
-            "__builtins__": __builtins__,
+            "__builtins__": BUILTINS,
             "pyautogui": pyautogui,
             "time": time,
             "sleep": time.sleep,
-            "activate_app": activate_app,
+            "activate_app": _activate_allowed_app,
             "type_text": type_text,
         }
-        for _verb in (
-            "click", "doubleClick", "tripleClick", "rightClick", "middleClick",
-            "moveTo", "moveRel", "move", "dragTo", "dragRel", "drag",
-            "mouseDown", "mouseUp", "scroll", "hscroll", "vscroll",
-            "press", "keyDown", "keyUp", "hotkey", "typewrite", "write",
-        ):
+        if "pyperclip" in code:
+            import pyperclip
+            ns["pyperclip"] = pyperclip
+        for _verb in INPUT_VERBS:
             _fn = getattr(pyautogui, _verb, None)
             if callable(_fn):
                 ns[_verb] = _fn
@@ -2073,7 +2125,7 @@ class ShepherdExecutionEngine:
                 "terminal."
             )
         with self._actuation_lease():
-            exec(code, ns)  # noqa: S102
+            exec(compiled, ns)  # noqa: S102
 
     def _dispatch(self, step: RoutineStep, variables: dict) -> None:
         with self._actuation_lease():
@@ -2384,19 +2436,26 @@ class ShepherdExecutionEngine:
     ) -> str:
         """
         Calls monitor at step boundary. Returns 'ok' or 'halt'.
-        On FLAG or HALT: emits monitor.alert with suggestion chips,
-        then blocks until the human approves/halts (or 30 s timeout).
+        On FLAG or HALT: emits monitor.alert with suggestion chips, then blocks until
+        the human approves/halts. Without an answer in time the step is not taken.
         Never called inside a click sequence.
         """
-        # Rule check — can fail gracefully without blocking the demo
         try:
             from services.monitor_agent import check_step
             result  = check_step(step, {"step_index": index, "run_id": run_id})
             verdict = result.get("verdict", "ok")
             reason  = result.get("reason", "")
+            unchecked = result.get("unchecked", False)
         except Exception as exc:
-            print(f"[monitor] check_step failed (non-fatal): {exc}")
-            return "ok"
+            print(f"[monitor] check_step failed: {exc}")
+            verdict, unchecked = "flag", True
+            reason = f"The policy check failed ({exc})"
+
+        # No check is not a pass. A human may accept that, once for the whole run.
+        if unchecked:
+            if self._unchecked_ok:
+                return "ok"
+            reason += ". Approve to go on without this check for the rest of the run."
 
         if verdict not in ("flag", "halt"):
             return verdict
@@ -2405,7 +2464,7 @@ class ShepherdExecutionEngine:
         # human already taught how to handle this milestone (save_as_rule → a node
         # procedure/conditional), auto-resolve a FLAG with that taught action
         # rather than stopping the human again. HALTs are hard stops, never auto.
-        if verdict == "flag":
+        if verdict == "flag" and not unchecked:
             taught = self._taught_resolution(index)
             if taught:
                 self._pending_override = taught
@@ -2426,7 +2485,8 @@ class ShepherdExecutionEngine:
         # ── Independent verifier (Haiku second opinion) ───────────────────────
         # Only for "flag" — "halt" from rules is already certain.
         # If verifier upgrades to "halt", skip the approval gate entirely.
-        if verdict == "flag":
+        # It judges a finding; a check that did not happen has none.
+        if verdict == "flag" and not unchecked:
             try:
                 import io as _io
                 import pyautogui as _pag
@@ -2490,6 +2550,7 @@ class ShepherdExecutionEngine:
             "reason":             reason,
             "trigger":            step.monitor_trigger,
             "awaiting_approval":  True,
+            "answer_within_s":    ANSWER_WITHIN_S,
             "suggestions":        sugg,
             "history_note":       history_note,
         })
@@ -2510,7 +2571,7 @@ class ShepherdExecutionEngine:
             threading.Thread(target=_voice_gate, daemon=True).start()
 
         answer    = gate.wait(timeout=ANSWER_WITHIN_S, halted=self._halt_flag.is_set)
-        decision  = answer.decision if answer else UNANSWERED[verdict]
+        decision  = answer.decision if answer else UNANSWERED
 
         # Speak the outcome so a hands-free operator hears the result (best-effort).
         if FEATURES["deepgram"] and getattr(_cfg, "VOICE_OVERSIGHT", False):
@@ -2572,6 +2633,9 @@ class ShepherdExecutionEngine:
                 scenario=reason, ts=time.time(),
             ))
             return "halt"
+
+        if unchecked and decision == "approve":
+            self._unchecked_ok = True
 
         instruction, flag = "", "one_off"
         if decision == "override":

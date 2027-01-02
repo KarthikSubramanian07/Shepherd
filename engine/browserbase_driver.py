@@ -154,7 +154,7 @@ class BrowserbaseDriver:
             ops = plan.get("ops") or []
             if not ops:
                 continue  # nothing to do this turn → re-observe
-            self._approved.clear()
+            self._approved &= {policy_engine.UNREADABLE}      # asked once per run
             for op in ops:
                 if self._halt.is_set() or self._session.halted:
                     return "aborted", "halt_requested", steps
@@ -228,11 +228,12 @@ class BrowserbaseDriver:
             "approval_id": approval_id, "agent_id": self._agent_id, "run_id": run_id,
             "step_index": index, "verdict": verdict, "trigger": None,
             "reason": f"{reason} (about to {self._describe(op)})",
-            "awaiting_approval": True, "suggestions": [], "history_note": "",
+            "awaiting_approval": True, "answer_within_s": ANSWER_WITHIN_S,
+            "suggestions": [], "history_note": "",
         })
         answer = gate.wait(ANSWER_WITHIN_S,
                            halted=lambda: self._halt.is_set() or self._session.halted)
-        decision = answer.decision if answer else UNANSWERED[verdict]
+        decision = answer.decision if answer else UNANSWERED
         self._emit("monitor.decision", {
             "approval_id": approval_id, "agent_id": self._agent_id, "run_id": run_id,
             "step_index": index, "decision": decision, "answered": answer is not None,
