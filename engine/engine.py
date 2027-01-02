@@ -946,6 +946,7 @@ class ShepherdExecutionEngine:
             "run_id":      run_id,
             "agent_id":    self._agent_id,
             "routine_id":  resolved.routine_id,
+            "goal":        intent_text,
             "mode":        self._mode,
             "total_steps": len(routine.steps),
             "variables":   variables,
@@ -1515,7 +1516,8 @@ class ShepherdExecutionEngine:
 
         event_bus.emit("workflow.start", {
             "workflow_id": workflow.id, "name": workflow.name,
-            "start": start_key, "goal": goal,
+            "start": start_key, "goal": goal, "run_id": run_id,
+            "total_steps": len(workflow.nodes),
         })
 
         status = "completed"
@@ -1553,7 +1555,7 @@ class ShepherdExecutionEngine:
                 chose_next="", extracted={},
             ))
             event_bus.emit("workflow.step", {
-                "workflow_id": workflow.id, "step_no": seq,
+                "run_id": run_id, "workflow_id": workflow.id, "step_no": seq,
                 "node_key": node.key, "label": node.label, "kind": node.kind,
                 "status": "done", "did": "(batched with the previous milestone)",
                 "branch": None, "next": "", "extracted": [], "options": payload,
@@ -1759,7 +1761,7 @@ class ShepherdExecutionEngine:
             )
             path.append(rec)
             event_bus.emit("workflow.step", {
-                "workflow_id": workflow.id, "step_no": step_no,
+                "run_id": run_id, "workflow_id": workflow.id, "step_no": step_no,
                 "node_key": cur.key, "label": cur.label, "kind": cur.kind,
                 "status": rec_status, "did": result_did,
                 "branch": result_branch, "next": result_next,

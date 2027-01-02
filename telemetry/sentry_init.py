@@ -86,11 +86,15 @@ def install() -> None:
         return
     try:
         from dashboard.events import event_bus
-        event_bus.subscribe(_on_event)
+        event_bus.subscribe(_on_bus_message)
         _installed = True
         print("[sentry] reliability tracing active — runs are transactions, halts are issues.")
     except Exception as e:
         print(f"[sentry] install failed (non-fatal): {e}")
+
+
+def _on_bus_message(message: dict) -> None:
+    _on_event(message.get("type", ""), message.get("data") or {})
 
 
 def _on_event(event_type: str, data: dict) -> None:
@@ -119,7 +123,8 @@ def _on_event(event_type: str, data: dict) -> None:
                 sp.set_status("internal_error")
         elif event_type == "execution.complete":
             _close_span(run_id)
-            _finish_txn(run_id, "ok")
+            _finish_txn(run_id, {"completed": "ok", "failed": "internal_error"}.get(
+                data.get("status") or "completed", "aborted"))
             _clear_replay(run_id)
         elif event_type == "execution.halted":
             _close_span(run_id)

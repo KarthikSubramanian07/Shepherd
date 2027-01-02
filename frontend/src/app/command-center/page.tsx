@@ -23,6 +23,8 @@ export default function CommandCenterPage() {
     [],
   );
 
+  const [dismissed, setDismissed] = useState<string[]>([]);
+  const interrupted = state.interruptedRuns.filter((r) => !dismissed.includes(r.runId));
   const [undelivered, setUndelivered] = useState(false);
 
   async function control(request: Promise<unknown>) {
@@ -51,6 +53,39 @@ export default function CommandCenterPage() {
       />
 
       <div className="space-y-6 p-6">
+        {interrupted.map((r) => (
+          <Card key={r.runId} className="border-accent/40 p-5">
+            <div className="text-sm font-semibold text-ink">
+              A crash cut this run off after {r.done} finished{" "}
+              {r.done === 1 ? "step" : "steps"}
+            </div>
+            <p className="mt-1 break-words text-sm text-ink">{r.goal}</p>
+            <p className="mt-1 text-xs text-muted">
+              Running it again starts from the first step, so anything it already sent,
+              bought or submitted could happen twice.
+            </p>
+            <div className="mt-3 flex gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setDismissed((ids) => [...ids, r.runId]);
+                  control(api.runGoal(r.goal));
+                }}
+              >
+                <Play size={12} /> Run it again
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setDismissed((ids) => [...ids, r.runId])}
+              >
+                Dismiss
+              </Button>
+            </div>
+          </Card>
+        ))}
+
         {/* Live execution card */}
         <Card className={`p-5 ${isHalted ? "border-halt/50 bg-halt/5" : isRunning ? "border-accent/40" : ""}`}>
           <div className="flex items-start justify-between gap-4">

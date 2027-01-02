@@ -65,6 +65,8 @@ export interface ExecutionState {
   cloudBrowserUrl: string | null;
   /** Cross-run memory recall for the active goal (a similar prior run was found). */
   memoryRecall: { goal: string; similarity: number; milestones: string[] } | null;
+  /** Runs a crash cut off; the agent does not repeat them unless asked to. */
+  interruptedRuns: { runId: string; goal: string; done: number }[];
   /** Medium natural-language summary of the last finished run (shown to the user). */
   response: string | null;
   /** Live milestone graph that replays node-by-node as the agent runs. */
@@ -86,6 +88,7 @@ const DEFAULT_STATE: ExecutionState = {
   armoriqGate: null,
   cloudBrowserUrl: null,
   memoryRecall: null,
+  interruptedRuns: [],
   response: null,
   graphNodes: [],
   stepToNode: {},
@@ -364,6 +367,19 @@ function applyEvent(
         },
       };
     // ── Cross-run memory recall ─────────────────────────────────────────────
+    case "run.interrupted":
+      return {
+        ...prev,
+        interruptedRuns: [
+          ...prev.interruptedRuns.filter((r) => r.runId !== d.run_id),
+          { runId: d.run_id as string, goal: d.goal as string, done: d.done as number },
+        ],
+      };
+    case "intent.received":
+      return {
+        ...prev,
+        interruptedRuns: prev.interruptedRuns.filter((r) => r.goal !== d.raw_text),
+      };
     case "memory.recall":
       return {
         ...prev,

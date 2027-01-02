@@ -46,6 +46,7 @@ def _stdin_producer(
     engine: ShepherdExecutionEngine,
     remote_intents: "queue.Queue[str]",
     idle: "threading.Event",
+    interrupted: "list[dict]",
 ) -> None:
     """
     Read typed (or spoken) goals from the command line and feed them into the
@@ -56,6 +57,10 @@ def _stdin_producer(
     Only prompts while the agent is idle (`idle` is set), so the "Intent ->" prompt
     never interleaves with a run's log output.
     """
+    try:
+        _ask_about_interrupted_runs(interrupted, remote_intents.put)
+    except EOFError:
+        return
     while True:
         idle.wait()   # hold the prompt until the current run finishes
         if FEATURES["deepgram"]:
@@ -267,28 +272,21 @@ def main() -> None:
         except Exception as e:
             print(f"[relay] Could not start: {e}")
 
-    # ── Durable run ledger: detect + resume any run orphaned by a crash ───────
-    # Each run is durably checkpointed milestone by milestone (off the click path).
-    # If the process died mid-run, the ledger is left "running"; on this boot we
-    # detect that and re-dispatch the task so a crash never silently abandons work.
+    # ── Off-path recorders: semantic recall of past runs, ledger of live ones ──
     try:
         from services import run_memory
         run_memory.install()   # cross-run semantic recall: index every completed run
     except Exception as e:
         print(f"[run_memory] install skipped (non-fatal): {e}")
 
+    interrupted: list[dict] = []
     try:
         from services import agentspan_durable
         agentspan_durable.install()
-        for led in agentspan_durable.resume_incomplete():
-            goal = led.get("goal") or ""
-            print(f"[durable] Interrupted run {led.get('run_id')} detected at "
-                  f"milestone {led.get('done', 0)}/{led.get('total', 0)} — "
-                  f"re-dispatching: {goal}")
-            if goal and not listen:
-                remote_intents.put(goal)
+        interrupted = agentspan_durable.resume_incomplete()
+        _report_interrupted_runs(interrupted)
     except Exception as e:
-        print(f"[durable] resume skipped (non-fatal): {e}")
+        print(f"[durable] check for interrupted runs skipped (non-fatal): {e}")
 
     # ── Orchestrated mode: many agents at once (ENABLE_ORCHESTRATOR) ──────────
     # Instead of the serial single-agent loop below, hand every goal to the
@@ -297,7 +295,8 @@ def main() -> None:
     # share the one desktop; Browserbase agents run in parallel cloud windows.
     from orchestrator.config import ENABLE_ORCHESTRATOR, DEFAULT_SURFACE_KIND
     if ENABLE_ORCHESTRATOR:
-        _run_orchestrated(engine, coords, telemetry, remote_intents, listen, DEFAULT_SURFACE_KIND)
+        _run_orchestrated(engine, coords, telemetry, remote_intents, listen,
+                          DEFAULT_SURFACE_KIND, interrupted)
         return
 
     # ── Main loop ─────────────────────────────────────────────────────────────
@@ -322,7 +321,7 @@ def main() -> None:
     if not listen:
         print("Type a goal at the prompt, or send one from the frontend. Ctrl-C to quit.")
         threading.Thread(
-            target=_stdin_producer, args=(engine, remote_intents, idle), daemon=True
+            target=_stdin_producer, args=(engine, remote_intents, idle, interrupted), daemon=True
         ).start()
 
     while True:
@@ -527,7 +526,8 @@ def main() -> None:
 _listen_mode = False  # set True by --listen; keeps the agent serving across goals
 
 
-def _run_orchestrated(engine, coords, telemetry, remote_intents, listen, default_kind) -> None:
+def _run_orchestrated(engine, coords, telemetry, remote_intents, listen, default_kind,
+                      interrupted) -> None:
     """Multi-agent loop: every goal becomes its own agent worker, all serialized
     through the ActionArbiter. Goals can carry a surface prefix to pick the lane:
         'browser: find the cheapest flight to NYC'   → a Browserbase agent
@@ -610,6 +610,10 @@ def _run_orchestrated(engine, coords, telemetry, remote_intents, listen, default
             except KeyboardInterrupt:
                 print("\n[shepherd] Bye."); return
 
+    try:
+        _ask_about_interrupted_runs(interrupted, _dispatch)
+    except (EOFError, KeyboardInterrupt):
+        print("\n[shepherd] Bye."); return
     while True:
         try:
             line = input("Goal → ").strip()
@@ -617,6 +621,31 @@ def _run_orchestrated(engine, coords, telemetry, remote_intents, listen, default
             print("\n[shepherd] Bye."); return
         if line:
             _dispatch(line)
+
+
+def _report_interrupted_runs(runs: list[dict]) -> None:
+    for led in runs:
+        print(f"[durable] A crash cut this run off after {led.get('done', 0)} finished "
+              f"steps: {led.get('goal')}")
+        event_bus.emit("run.interrupted", {
+            k: led.get(k) for k in ("run_id", "goal", "done", "total")})
+    if runs:
+        print("[durable] Nothing is run again unless you ask for it.")
+
+
+def _ask_about_interrupted_runs(runs: list[dict], submit) -> None:
+    """Run a cut-off goal again only if the person at the terminal says so. It starts
+    from step one, and what it already did may not bear repeating."""
+    if not runs or sys.stdin is None or not sys.stdin.isatty():
+        return
+    for led in runs:
+        goal = led.get("goal")
+        if not goal:
+            continue
+        print(f"\nInterrupted: {goal}\nRunning it again starts from the first step, so "
+              "anything it already sent, bought or submitted could happen twice.")
+        if input("Run it again? [y/N] ").strip().lower() in ("y", "yes"):
+            submit(goal)
 
 
 def _halted_while_routing(engine) -> bool:
