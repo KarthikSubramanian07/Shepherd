@@ -913,12 +913,11 @@ async def verify_audit() -> JSONResponse:
 
 @app.get("/api/policy")
 async def get_policy() -> JSONResponse:
-    """Return the current governance policy rules (from data/policy.yaml)."""
+    """Return the governance policy rules in force (POLICY_PATH, data/policy.yaml)."""
     try:
         import yaml
-        from pathlib import Path
-        raw = Path("data/policy.yaml").read_text()
-        return JSONResponse(yaml.safe_load(raw))
+        from services.policy_engine import _POLICY_PATH
+        return JSONResponse(yaml.safe_load(_POLICY_PATH.read_text()))
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
