@@ -186,8 +186,11 @@ def _ts_iso(v) -> str | None:
         return None
 
 
-def _run_status(steps: list) -> str:
-    for s in steps:
+def _run_status(run: dict) -> str:
+    status = run.get("status")
+    if status:
+        return "aborted" if status == "suspended" else status
+    for s in run.get("steps", []):      # stored before the outcome was
         if s.get("status") == "halted":
             return "aborted"
         if s.get("status") == "failed":
@@ -196,7 +199,6 @@ def _run_status(steps: list) -> str:
 
 
 def _run_summary(r: dict) -> dict:
-    steps = r.get("steps", [])
     routine_id = r.get("routine_id", "")
     routine_name = routine_id
     try:
@@ -211,7 +213,7 @@ def _run_summary(r: dict) -> dict:
         "routineName": routine_name,
         "agentId": "shepherd-agent",
         "agentName": "Shepherd",
-        "status": _run_status(steps),
+        "status": _run_status(r),
         "startedAt": _ts_iso(r.get("started_at")) or datetime.utcnow().isoformat() + "Z",
         "endedAt": _ts_iso(r.get("ended_at")),
         "confidence": r.get("confidence", 1.0),

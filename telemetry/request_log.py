@@ -22,8 +22,24 @@ import logging
 import os
 import sys
 import textwrap
+from logging.handlers import RotatingFileHandler
 
-_LOG_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "requests.log")
+from telemetry.redact import redact_code
+
+_LOG_PATH = os.getenv("REQUEST_LOG_PATH") or os.path.join(
+    os.path.dirname(__file__), "..", "data", "requests.log")
+# Keeps the last few runs and bounds the file: goals and reasoning pile up in it.
+_MAX_BYTES, _KEEP_OLD = 5_000_000, 1
+
+
+class _PrivateFile(RotatingFileHandler):
+    """Only the user who runs the agent may read it, including what was there before."""
+
+    def _open(self):
+        os.close(os.open(self.baseFilename, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600))
+        if os.path.isfile(self.baseFilename):      # not /dev/null
+            os.chmod(self.baseFilename, 0o600)
+        return super()._open()
 
 
 def _build() -> logging.Logger:
@@ -34,7 +50,7 @@ def _build() -> logging.Logger:
     lg.propagate = False
     fmt = logging.Formatter("%(asctime)s │ %(message)s", "%H:%M:%S")
     try:
-        fh = logging.FileHandler(_LOG_PATH)
+        fh = _PrivateFile(_LOG_PATH, maxBytes=_MAX_BYTES, backupCount=_KEEP_OLD)
         fh.setFormatter(fmt)
         lg.addHandler(fh)
     except Exception:
@@ -74,7 +90,7 @@ def agent_turn(run_id: str, index: int, reasoning: str, code: str, signal: str =
             max_lines=8, placeholder=" …")
         _log.info(wrapped)
     if code:
-        lines = code.strip().splitlines()
+        lines = redact_code(code).strip().splitlines()
         if lines:
             _log.info("    action : %s", lines[0])
             for ln in lines[1:]:

@@ -6,10 +6,13 @@ Session-scoped on purpose: the coalescer's worker thread can write after the tes
 that queued the trace has already finished.
 """
 import os
+import tempfile
 
 # Hostnames the in-process HTTP clients use, which the dashboard would refuse.
 os.environ["DASHBOARD_ALLOWED_HOSTS"] = "testserver,t"
 os.environ["CORS_ALLOW_ORIGINS"] = "https://hub.example"
+# Opened on import, so a fixture would be too late.
+os.environ["REQUEST_LOG_PATH"] = os.path.join(tempfile.mkdtemp(), "requests.log")
 
 import pytest
 

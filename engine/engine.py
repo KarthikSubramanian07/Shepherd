@@ -53,6 +53,7 @@ from engine.run_summary import summarize_run
 from dashboard.events import event_bus
 from telemetry import audit_log
 from telemetry import request_log as rlog
+from telemetry.redact import redact_code, redact_variables
 from telemetry.telemetry import current_trace_id
 from telemetry.sentry_init import capture as sentry_capture
 from telemetry import session_replay
@@ -778,8 +779,8 @@ class ShepherdExecutionEngine:
                                 "run_id": run_id,
                                 "goal": goal,
                                 "step_index": i,
-                                "code": result.code,
-                                "variables": variables,
+                                "code": redact_code(result.code),
+                                "variables": redact_variables(variables),
                             })
                             self._last_run_sentry_captured = True
                             s.set_attribute("error.message", step_error)
@@ -1074,7 +1075,7 @@ class ShepherdExecutionEngine:
                 self._last_execute_span_id = _current_span_id()
                 span.set_attribute("routine.id",   resolved.routine_id)
                 span.set_attribute("routine.mode", self._mode)
-                for k, v in variables.items():
+                for k, v in redact_variables(variables).items():
                     span.set_attribute(f"routine.variable.{k}", v)
 
                 for i, step in enumerate(routine.steps):
@@ -1241,7 +1242,7 @@ class ShepherdExecutionEngine:
                                 "step_index": i,
                                 "step_description": step.description or step.action,
                                 "instruction": step_instruction,
-                                "variables": variables,
+                                "variables": redact_variables(variables),
                             })
                             self._last_run_sentry_captured = True
                             s.set_attribute("error.message", step_error)
@@ -1305,7 +1306,7 @@ class ShepherdExecutionEngine:
 
                 chain_in = routine.description
                 if variables:
-                    chain_in += "\n" + str(variables)
+                    chain_in += "\n" + str(redact_variables(variables))
                 chain_out = f"status={status}, steps={steps_done}/{len(routine.steps)}"
                 if error:
                     chain_out += f", error={error}"

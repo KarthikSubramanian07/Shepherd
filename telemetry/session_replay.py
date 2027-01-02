@@ -22,6 +22,7 @@ from collections import deque
 from typing import Optional
 
 from config import FEATURES
+from telemetry.redact import redact_code
 
 # Only the frames leading up to a failure matter, so the per-run buffer is bounded.
 _MAX_FRAMES = 12
@@ -69,7 +70,7 @@ def record(
         "reasoning": (reasoning or "")[:600] or None,
         "target": target,
         "coords": list(coords) if coords else None,
-        "code": (code or "")[:400] or None,
+        "code": redact_code(code or "")[:400] or None,
         "status": status,
     }
     with _lock:

@@ -39,6 +39,7 @@ from telemetry.sentry_init import (
 )
 from telemetry.memory import ExecutionMemory
 from telemetry.evolution import RoutineEvolution
+from telemetry.redact import redact_variables
 from dashboard.events import event_bus
 
 
@@ -705,7 +706,7 @@ def _after_run(engine, telemetry, memory, result, confidence: float) -> None:
                 "error": result.error,
                 "steps_completed": result.steps_completed,
                 "duration_ms": result.duration_ms,
-                "variables": result.variables,
+                "variables": redact_variables(result.variables),
             },
             trace_id=engine.last_trace_id,
         )

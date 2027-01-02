@@ -8,6 +8,11 @@ from typing import Optional
 
 from config import FEATURES, REDIS_URL
 from shepherd_types import ExecutionResult, StepRecord, ReplayRecord
+from telemetry.redact import redact_variables
+
+
+_KEEP_RUNS = 500                 # the Replay panel lists the latest 20
+_KEEP_RUN_S = 90 * 24 * 3600     # a run's own page
 
 
 class ExecutionMemory:
@@ -33,21 +38,24 @@ class ExecutionMemory:
             return None
         try:
             run_id = result.run_id or str(uuid.uuid4())[:8]
+            variables = redact_variables(result.variables)
             record = ReplayRecord(
                 run_id=run_id,
                 routine_id=result.routine_id,
                 started_at=result.started_at,
                 ended_at=result.ended_at,
                 steps=steps,
-                variables=result.variables,
+                variables=variables,
                 confidence=confidence,
             )
             payload = _serialize(record)
+            payload["status"] = result.status
             js = json.dumps(payload)
             self._r.lpush("shepherd:executions", js)
-            self._r.set(f"shepherd:run:{run_id}", js)
+            self._r.ltrim("shepherd:executions", 0, _KEEP_RUNS - 1)
+            self._r.set(f"shepherd:run:{run_id}", js, ex=_KEEP_RUN_S)
             self._r.set(f"shepherd:last:{result.routine_id}", js)
-            for k, v in result.variables.items():
+            for k, v in variables.items():
                 self._r.set(f"shepherd:var:{k}", v)
             return run_id
         except Exception as e:
