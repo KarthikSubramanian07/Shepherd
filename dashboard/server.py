@@ -740,8 +740,8 @@ async def integrations() -> JSONResponse:
         s = agentspan_durable.stats()
         out.append(_ok("Agentspan durable", "reliability",
                        "active" if s.get("available") else "off",
-                       f"{s.get('runs_tracked', 0)} runs checkpointed; crash-resume" if s.get("available")
-                       else "Redis needed for crash-resume"))
+                       f"{s.get('runs_tracked', 0)} runs checkpointed; crashes noticed" if s.get("available")
+                       else "Redis needed to notice crashed runs"))
     except Exception:
         out.append(_ok("Agentspan durable", "reliability", "off", "unavailable"))
 
