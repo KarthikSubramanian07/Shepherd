@@ -671,7 +671,10 @@ def _halted_while_routing(engine) -> bool:
     if not engine.halt_requested():
         return False
     print("[shepherd] Stopped before anything ran.\n")
-    event_bus.emit("execution.halted", {"step_index": 0, "reason": "halt_requested"})
+    event_bus.emit("execution.complete", {
+        "run_id": None, "status": "aborted", "steps_completed": 0, "duration_ms": 0,
+        "response": "Stopped before anything ran.",
+    })
     return True
 
 

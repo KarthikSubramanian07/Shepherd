@@ -134,3 +134,15 @@ def test_browser_agent_does_not_act_on_a_page_it_cannot_read(monkeypatch):
         frames=[SimpleNamespace(evaluate=broken)]))
     page, _, result, _ = _browse("", [PRESS] * 10, monkeypatch)
     assert page.acted == [] and result.status == "failed"
+
+
+def test_a_desktop_left_alone_between_two_goals_is_not_stuck(monkeypatch):
+    from services import monitor_agent
+    clock = [1000.0]
+    monkeypatch.setattr(monitor_agent, "time", SimpleNamespace(time=lambda: clock[0]))
+    screen = SimpleNamespace(tobytes=lambda: b"same pixels")
+    assert monitor_agent._check_screen("", screen, "run-1") is None
+    clock[0] += 600
+    assert monitor_agent._check_screen("", screen, "run-2") is None
+    clock[0] += 600          # unchanged within one run still is
+    assert monitor_agent._check_screen("", screen, "run-2")["verdict"] == "flag"

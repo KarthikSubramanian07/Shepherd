@@ -34,7 +34,7 @@ def check_step(step: RoutineStep, screen_state: dict = {}) -> dict:  # noqa: B00
         import pyautogui
         shot = pyautogui.screenshot()
         text = _ocr(shot)
-        result = _check_screen(text, shot)
+        result = _check_screen(text, shot, screen_state.get("run_id", ""))
         if result:
             return result
     except Exception as e:
@@ -51,7 +51,7 @@ def _ocr(screenshot) -> str:
         return ""
 
 
-def _check_screen(text: str, screenshot=None) -> Optional[dict]:
+def _check_screen(text: str, screenshot=None, run_id: str = "") -> Optional[dict]:
     # Policy engine: configurable rules from policy.yaml
     result = evaluate_screen(text)
     if result:
@@ -61,7 +61,8 @@ def _check_screen(text: str, screenshot=None) -> Optional[dict]:
     global _last_hash, _last_hash_time
     if screenshot is not None:
         try:
-            h = hash(screenshot.tobytes())
+            # Per run: a desktop left alone between two goals is not stuck.
+            h = hash((run_id, screenshot.tobytes()))
             now = time.time()
             if h == _last_hash and (now - _last_hash_time) > _STUCK_THRESHOLD:
                 _last_hash_time = now

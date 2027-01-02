@@ -1703,7 +1703,7 @@ class ShepherdExecutionEngine:
                             if self._check_monitor(
                                 RoutineStep(action="agent_s", description=cur.label),
                                 step_no, run_id, workflow.id,
-                            ) == "halt":
+                            ) == "halt" or self._halt_flag.is_set():
                                 result_status, result_next = "blocked", "END"
                                 blocked_on = "monitor_halt"
                                 break
@@ -1821,7 +1821,8 @@ class ShepherdExecutionEngine:
             status, blocked_on = "aborted", "max steps exceeded"
 
         if status != "completed":
-            self._audit(run_id, seq, "halt", "halted", reason=blocked_on)
+            self._audit(run_id, seq, "halt", "halted",
+                        reason=(blocked_on or "").removeprefix("__HELP__:"))
         event_bus.emit("workflow.done", {
             "workflow_id": workflow.id, "status": status,
             "steps": len(path), "blocked_on": blocked_on,
@@ -2390,7 +2391,7 @@ class ShepherdExecutionEngine:
         # Rule check — can fail gracefully without blocking the demo
         try:
             from services.monitor_agent import check_step
-            result  = check_step(step, {"step_index": index})
+            result  = check_step(step, {"step_index": index, "run_id": run_id})
             verdict = result.get("verdict", "ok")
             reason  = result.get("reason", "")
         except Exception as exc:
