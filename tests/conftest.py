@@ -7,9 +7,9 @@ that queued the trace has already finished.
 """
 import os
 
-# FastAPI's TestClient talks to http://testserver, which the dashboard would
-# otherwise refuse as an unknown host.
-os.environ["CORS_ALLOW_ORIGINS"] = "http://testserver"
+# Hostnames the in-process HTTP clients use, which the dashboard would refuse.
+os.environ["DASHBOARD_ALLOWED_HOSTS"] = "testserver,t"
+os.environ["CORS_ALLOW_ORIGINS"] = "https://hub.example"
 
 import pytest
 

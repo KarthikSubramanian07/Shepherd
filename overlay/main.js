@@ -11,7 +11,7 @@
 // control), so no Shepherd backend coupling lives here beyond the URL.
 
 const {
-  app, BrowserWindow, ipcMain, globalShortcut, screen, Tray, Menu, nativeImage,
+  app, BrowserWindow, ipcMain, globalShortcut, screen, session, Tray, Menu, nativeImage,
 } = require("electron");
 const path = require("node:path");
 
@@ -192,6 +192,22 @@ function registerShortcuts() {
   });
 }
 
+// The backend turns away requests that come from web pages it does not know, and a
+// file:// page looks like one. This window only ever loads our own index.html, so
+// drop the headers that mark it as a page; a website in a browser cannot do that.
+function identifyAsLocalApp() {
+  const { host } = new URL(SHEPHERD_URL);
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ["http", "https", "ws", "wss"].map((s) => `${s}://${host}/*`) },
+    ({ requestHeaders }, callback) => {
+      for (const name of Object.keys(requestHeaders)) {
+        if (/^(origin|sec-fetch-site)$/i.test(name)) delete requestHeaders[name];
+      }
+      callback({ requestHeaders });
+    }
+  );
+}
+
 ipcMain.handle("set-clickthrough", (_e, enabled) => applyClickThrough(!!enabled));
 ipcMain.handle("quit-overlay", () => app.quit());
 ipcMain.handle("get-config", () => ({ shepherdUrl: SHEPHERD_URL }));
@@ -200,6 +216,7 @@ app.whenReady().then(() => {
   // Run as a macOS accessory app (no dock icon) — the proper mode for an
   // always-on-top HUD. The tray icon remains the way to summon/quit it.
   if (process.platform === "darwin" && app.dock) app.dock.hide();
+  identifyAsLocalApp();
   createWindow();
   createTray();
   registerShortcuts();

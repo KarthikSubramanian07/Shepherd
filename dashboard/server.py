@@ -20,6 +20,7 @@ from config import DASHBOARD_PORT
 from dashboard.events import event_bus
 from dashboard import fleet_trace as _fleet_trace
 from dashboard.deepgram_routes import router as deepgram_router
+from dashboard.request_guard import LOCAL_ORIGIN_RE, RequestGuard
 
 # Wire up per-agent trace accumulation for the Fleet view so it captures
 # events as soon as the event_bus is active (before any orchestrator runs).
@@ -239,10 +240,17 @@ _cors_extra = [o.strip() for o in os.getenv("CORS_ALLOW_ORIGINS", "").split(",")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_extra,
-    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+    allow_origin_regex=LOCAL_ORIGIN_RE,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+# Added last, so it runs first.
+app.add_middleware(
+    RequestGuard,
+    allowed_origins=_cors_extra,
+    allowed_hosts=[h.strip() for h in os.getenv("DASHBOARD_ALLOWED_HOSTS", "").split(",")
+                   if h.strip()],
 )
 app.include_router(deepgram_router)
 
