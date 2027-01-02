@@ -23,6 +23,13 @@ export default function CommandCenterPage() {
     [],
   );
 
+  const [undelivered, setUndelivered] = useState(false);
+
+  async function control(request: Promise<unknown>) {
+    setUndelivered(false);
+    await request.catch(() => setUndelivered(true));
+  }
+
   const isRunning = state.status === "running";
   const isHalted = state.status === "halted";
 
@@ -178,19 +185,26 @@ export default function CommandCenterPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => api.approveStep()}
+                  onClick={() => control(api.approveStep(state.monitorAlert?.approvalId))}
                 >
                   <CheckCircle2 size={13} /> Approve
                 </Button>
                 <Button
                   size="sm"
                   variant="danger"
-                  onClick={() => api.haltExecution()}
+                  onClick={() => control(api.haltExecution(state.monitorAlert?.approvalId))}
                 >
                   <Square size={12} /> Halt
                 </Button>
               </div>
             </div>
+          )}
+
+          {undelivered && (
+            <p role="alert" className="mt-3 text-sm text-halt">
+              That did not reach an agent. The question may already be answered, or the
+              agent may have disconnected.
+            </p>
           )}
 
           {/* ArmorIQ pre-flight intent authorization · cryptographic gate before step 1 */}
@@ -258,7 +272,7 @@ export default function CommandCenterPage() {
                   Live execution path
                 </span>
                 {isRunning && (
-                  <Button size="sm" variant="danger" onClick={() => api.haltExecution()}>
+                  <Button size="sm" variant="danger" onClick={() => control(api.haltExecution())}>
                     <Square size={12} /> Stop agent
                   </Button>
                 )}

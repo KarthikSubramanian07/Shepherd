@@ -837,6 +837,7 @@ function onMonitor(d){
       chip.onclick = () => sendDecision(s.action);
       sr.appendChild(chip);
     });
+    _approvalId = d.approval_id || '';
     $('approval').classList.add('show');
     const defaultAct = d.verdict === 'halt' ? 'halt' : 'approve';
     startApprovalTimer(defaultAct);
@@ -1348,6 +1349,7 @@ function log(type, idx, desc, status, dur){
 
 // ── Approval timer ─────────────────────────────────────────────────────────
 let _approvalTimer   = null;
+let _approvalId      = '';     // which question the buttons answer
 let _approvalCount   = 30;
 let _approvalDefault = 'approve';
 
@@ -1383,7 +1385,19 @@ function hideApproval(){
 
 function sendDecision(decision){
   hideApproval();
-  fetch('/api/control/' + decision, {method: 'POST'}).catch(() => {});
+  postControl(decision, {});
+}
+
+async function postControl(decision, body){
+  const what = decision + ' was not delivered';
+  try {
+    const r = await fetch('/api/control/' + decision, {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({...body, approval_id: _approvalId}),
+    });
+    if(!r.ok) log('MON', '', what + ': ' + ((await r.json()).error || r.status), 'halt', '');
+  } catch(e) { log('MON', '', what + ': ' + e, 'halt', ''); }
 }
 
 function toggleOverride(){
@@ -1397,11 +1411,7 @@ function sendOverride(){
   if(!instr) return;
   $('override-input').value = '';
   hideApproval();
-  fetch('/api/control/override', {
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({instruction: instr}),
-  }).catch(() => {});
+  postControl('override', {instruction: instr});
 }
 
 // ── Deviation badge ─────────────────────────────────────────────────────────

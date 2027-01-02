@@ -2403,9 +2403,7 @@ class ShepherdExecutionEngine:
                 print(f"[verifier] failed (non-fatal, keeping flag): {ve}")
 
         # Approval gate — separated so exceptions here don't silently return "ok"
-        from engine.approvals import (
-            suggestions_for, request_approval, get_override_instruction, get_override_flag,
-        )
+        from engine.approvals import open_gate, suggestions_for
 
         sugg = suggestions_for(step.monitor_trigger)
 
@@ -2422,7 +2420,12 @@ class ShepherdExecutionEngine:
             except Exception:
                 pass
 
+        # Opened before the question goes out, so an instant answer is not lost.
+        approval_id = f"{run_id}-{index}-{uuid.uuid4().hex[:6]}"
+        gate = open_gate(approval_id)
         event_bus.emit("monitor.alert", {
+            "approval_id":        approval_id,
+            "agent_id":           self._agent_id,
             "run_id":             run_id,
             "step_index":         index,
             "verdict":            verdict,
@@ -2443,13 +2446,14 @@ class ShepherdExecutionEngine:
                     from engine.approvals import set_decision
                     d = _vg(_reason)
                     if d in ("approve", "halt"):
-                        set_decision(d)
+                        set_decision(d, approval_id)
                 except Exception as e:
                     print(f"[voice] gate non-fatal: {e}")
             threading.Thread(target=_voice_gate, daemon=True).start()
 
         default   = "approve" if verdict == "flag" else "halt"
-        decision  = request_approval(index, reason, timeout=30.0, default=default)
+        answer    = gate.wait(timeout=30.0, halted=self._halt_flag.is_set)
+        decision  = answer.decision if answer else default
 
         # Speak the outcome so a hands-free operator hears the result (best-effort).
         if FEATURES["deepgram"] and getattr(_cfg, "VOICE_OVERSIGHT", False):
@@ -2460,7 +2464,8 @@ class ShepherdExecutionEngine:
             ).start()
 
         event_bus.emit("monitor.decision", {
-            "run_id": run_id, "step_index": index, "decision": decision,
+            "approval_id": approval_id, "run_id": run_id, "step_index": index,
+            "decision": decision, "answered": answer is not None,
         })
 
         # Arize close-the-loop: an LLM-judge scores whether this oversight call was
@@ -2511,8 +2516,7 @@ class ShepherdExecutionEngine:
 
         instruction, flag = "", "one_off"
         if decision == "override":
-            instruction = get_override_instruction()
-            flag = get_override_flag()
+            instruction, flag = answer.instruction, answer.flag
             self._pending_override = instruction
 
         # Record the human resolution so the coalescer can bake it (teaching loop).

@@ -14,6 +14,7 @@ export interface ShepherdEvent {
 }
 
 export interface MonitorAlert {
+  approvalId?: string;
   reason: string;
   verdict: string;
   stepIndex: number;
@@ -248,6 +249,7 @@ function applyEvent(
         ...prev,
         status: "halted",
         monitorAlert: {
+          approvalId: d.approval_id as string | undefined,
           reason: (d.reason as string) ?? "Unknown",
           verdict: (d.verdict as string) ?? "flag",
           stepIndex: (d.step_index as number) ?? prev.stepIndex ?? 0,

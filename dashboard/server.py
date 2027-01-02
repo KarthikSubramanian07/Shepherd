@@ -65,8 +65,9 @@ def _create_intervention(data: dict) -> None:
 
     _interventions.append({
         "id": f"iv-{_intervention_counter}",
-        "runId": _state.get("run_id") or "",
-        "agentId": "shepherd-agent",
+        "approvalId": data.get("approval_id") or "",
+        "runId": data.get("run_id") or _state.get("run_id") or "",
+        "agentId": data.get("agent_id") or "shepherd-agent",
         "routineId": _state.get("routine_id") or "",
         "stepId": f"step-{step_index}",
         "detection": {
@@ -298,11 +299,13 @@ def _track_state(message: dict) -> None:
     elif t == "monitor.decision":
         if d.get("decision") != "halt":
             _state["status"] = "running"
-        # Resolve the most recent pending intervention
+        # Resolve the question it answers (agents from before ids: the latest one)
+        approval_id = d.get("approval_id")
         for iv in reversed(_interventions):
-            if iv["status"] == "pending":
+            if iv["status"] == "pending" and approval_id in (None, iv["approvalId"]):
                 iv["status"] = "resolved"
-                iv["resolution"] = "approved" if d.get("decision") == "approve" else "rejected"
+                iv["resolution"] = {"approve": "approved", "override": "provided_input"}.get(
+                    d.get("decision"), "rejected")
                 iv["resolvedAt"] = datetime.utcnow().isoformat() + "Z"
                 break
     elif t == "workflow.start":
@@ -409,31 +412,49 @@ async def get_routine_info(routine_id: str) -> JSONResponse:
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
+def _answer(decision: str, instruction: str = "", flag: str = "one_off",
+            approval_id: str = "") -> JSONResponse | None:
+    """Hand a human's answer to the agent waiting for it. None when it was delivered,
+    otherwise the error to return."""
+    from engine.approvals import set_decision, set_override
+    if decision == "override":
+        delivered = set_override(instruction, flag, approval_id)
+    else:
+        delivered = set_decision(decision, approval_id)
+    if delivered or (decision == "halt" and not approval_id and _stop_runs()):
+        return None
+    return JSONResponse({"ok": False, "error": "no agent is waiting for this answer"},
+                        status_code=409)
+
+
 @app.post("/api/control/{decision}")
 async def control_decision(decision: str, request: Request) -> JSONResponse:
-    """approve | halt | override — override body:
-       {"instruction": "...", "flag": "one_off" | "save_as_rule"}
+    """approve | halt | override — body (required for override only):
+       {"approval_id": "...", "instruction": "...", "flag": "one_off" | "save_as_rule"}
+
+       approval_id comes from the monitor.alert event and says which question is being
+       answered. Without it an approve/override is accepted only while exactly one
+       agent is waiting, and a halt stops everything.
 
        flag is the teaching gate: save_as_rule bakes the resolution into the
        workflow as a conditional clause; one_off applies it for this run only.
     """
-    from engine.approvals import set_decision, set_override
-    if decision == "override":
-        try:
-            body = await request.json()
-            instruction = (body.get("instruction") or "").strip()
-            flag = (body.get("flag") or "one_off").strip()
-        except Exception:
-            instruction, flag = "", "one_off"
-        if instruction:
-            set_override(instruction, flag)
-        else:
-            set_decision("approve")
-    elif decision in ("approve", "halt"):
-        set_decision(decision)
-    else:
+    if decision not in ("approve", "halt", "override"):
         return JSONResponse({"error": "invalid decision"}, status_code=400)
-    return JSONResponse({"ok": True, "decision": decision})
+    try:
+        body = json.loads(await request.body() or b"{}")
+        instruction = (body.get("instruction") or "").strip()
+        flag = (body.get("flag") or "one_off").strip()
+        approval_id = (body.get("approval_id") or "").strip()
+    except (ValueError, AttributeError):
+        # A halt must work however badly it is asked for.
+        if decision != "halt":
+            return JSONResponse({"error": "invalid body"}, status_code=400)
+        instruction, flag, approval_id = "", "one_off", ""
+    if decision == "override" and not instruction:
+        decision = "approve"
+    refused = _answer(decision, instruction, flag, approval_id)
+    return refused or JSONResponse({"ok": True, "decision": decision})
 
 
 @app.post("/api/workflow/{action}")
@@ -891,23 +912,31 @@ async def resolve_intervention(intervention_id: str, request: Request) -> JSONRe
     if iv is None:
         return JSONResponse({"error": "not found"}, status_code=404)
     try:
-        body = await request.json()
-        resolution = body.get("resolution", "approved")
-    except Exception:
-        resolution = "approved"
+        body = json.loads(await request.body())
+        resolution, note = body.get("resolution"), (body.get("note") or "").strip()
+    except (ValueError, AttributeError):
+        return JSONResponse({"error": "invalid body"}, status_code=400)
+    if resolution not in ("approved", "rejected", "provided_input"):
+        return JSONResponse({"error": "resolution must be approved, rejected or "
+                                      "provided_input"}, status_code=400)
+    if resolution == "provided_input" and not note:
+        return JSONResponse({"error": "provided_input needs a note"}, status_code=400)
+    if iv["status"] != "pending":
+        return JSONResponse({"error": "already resolved"}, status_code=409)
 
-    from engine.approvals import set_decision
-    if resolution == "rejected":
-        set_decision("halt")
-    else:
-        set_decision("approve")
+    decision = {"approved": "approve", "rejected": "halt",
+                "provided_input": "override"}[resolution]
+    refused = _answer(decision, instruction=note, approval_id=iv["approvalId"])
+    if refused:
+        iv["status"] = "dismissed"     # the agent that asked is gone
+        return refused
 
     iv["status"] = "resolved"
     iv["resolution"] = resolution
     iv["resolvedBy"] = "dashboard"
     iv["resolvedAt"] = datetime.utcnow().isoformat() + "Z"
-    if isinstance(body, dict) and body.get("note"):
-        iv["note"] = body["note"]
+    if note:
+        iv["note"] = note
     return JSONResponse(iv)
 
 
@@ -1154,24 +1183,23 @@ async def new_task(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "action": "new_task", "text": text})
 
 
+def _stop_runs() -> bool:
+    """Stop whatever is running in this process. False when nothing can be stopped."""
+    halted = False
+    if _engine_ref is not None:
+        _engine_ref.request_halt()
+        halted = True
+    if _orchestrator is not None:
+        _orchestrator.halt_all()
+        halted = True
+    return halted
+
+
 @app.post("/api/halt")
 async def halt_task() -> JSONResponse:
     """Stop the current run — used by the overlay HUD's Stop button. Halts the
     in-process engine (and the whole fleet if the orchestrator is running)."""
-    halted = False
-    if _engine_ref is not None:
-        try:
-            _engine_ref.request_halt()
-            halted = True
-        except Exception:
-            pass
-    if _orchestrator is not None:
-        try:
-            _orchestrator.halt_all()
-            halted = True
-        except Exception:
-            pass
-    return JSONResponse({"ok": halted})
+    return _answer("halt") or JSONResponse({"ok": True})
 
 
 def start_dashboard() -> None:

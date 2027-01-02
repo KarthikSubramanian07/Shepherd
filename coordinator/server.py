@@ -335,6 +335,7 @@ class Hub:
         elif t == "monitor.alert":
             conn.status = "blocked"
             conn.block = {
+                "approvalId":  d.get("approval_id"),
                 "stepIndex":   d.get("step_index"),
                 "verdict":     d.get("verdict"),
                 "trigger":     d.get("trigger"),
