@@ -12,6 +12,8 @@ Three entry points:
 """
 
 import os
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -208,3 +210,34 @@ def get_limits() -> dict:
         "max_actions_per_minute": c.get("max_actions_per_minute", 0),
         "max_steps_per_run": c.get("max_steps_per_run", 0),
     }
+
+
+@dataclass
+class LimitHit:
+    reason: str       # machine-readable, for the execution.halted event
+    message: str
+
+
+class RunLimiter:
+    """Applies get_limits() to one run. Ask exceeded() once before each action."""
+
+    def __init__(self) -> None:
+        self._limits = get_limits()
+        self._steps = 0
+        self._recent: list[float] = []
+
+    def exceeded(self) -> Optional[LimitHit]:
+        """None when the action may go ahead (and is then counted)."""
+        max_steps = self._limits["max_steps_per_run"]
+        if max_steps and self._steps >= max_steps:
+            return LimitHit("containment_step_limit",
+                            f"run exceeded max_steps_per_run={max_steps}")
+        max_apm = self._limits["max_actions_per_minute"]
+        now = time.time()
+        self._recent = [t for t in self._recent if now - t < 60]
+        if max_apm and len(self._recent) >= max_apm:
+            return LimitHit("containment_rate_limit",
+                            f"rate limit {max_apm} actions/min exceeded")
+        self._steps += 1
+        self._recent.append(now)
+        return None

@@ -198,8 +198,7 @@ class ShepherdExecutionEngine:
         self._interventions: list[InterventionEvent] = []  # human teaching this run → coalescer
         self._halt_flag = threading.Event()
         self._pending_override: str = ""
-        # Rate-limit tracking (resets each run)
-        self._run_action_times: list[float] = []
+        self._limiter = policy_engine.RunLimiter()   # steps + actions/min, new each run
         self._run_variables: dict[str, str] = {}
         # Mid-run steering: operator can amend the goal while running or resume from halt
         self._steer_queue: queue.Queue[tuple[str, bool]] = queue.Queue()  # (text, remember)
@@ -429,6 +428,8 @@ class ShepherdExecutionEngine:
                       f"(run #{graph.run_count})"
                       + (f", {len(taught_parts)} taught correction(s)" if taught_parts else ""))
 
+        self._pending_override = ""
+        self._limiter = policy_engine.RunLimiter()
         event_bus.emit("execution.start", {
             "run_id":      run_id,
             "agent_id":    self._agent_id,
@@ -518,6 +519,10 @@ class ShepherdExecutionEngine:
                     if verdict == "halt":
                         suspend(i, reason="monitor_halt")
                         break
+                    if self._pending_override:
+                        # "Continue, but do this instead" — the agent must hear it.
+                        goal = f"{goal}\n\n[OPERATOR STEER]: {self._pending_override}"
+                        self._pending_override = ""
 
                     step_t0 = time.time()
                     event_bus.emit("step.start", {
@@ -690,6 +695,13 @@ class ShepherdExecutionEngine:
                         event_bus.emit("step.error", {
                             "run_id": run_id, "index": i, "error": error,
                         })
+                        break
+
+                    over = self._limiter.exceeded()
+                    if over:
+                        error = f"Containment: {over.message}"
+                        print(f"[containment] {error}")
+                        suspend(i, reason=over.reason, error=error)
                         break
 
                     with self._telemetry.span("action.agent_s", oi_kind="TOOL") as s:
@@ -883,7 +895,8 @@ class ShepherdExecutionEngine:
         self.last_trace_id = None
         self._last_run_sentry_captured = False
         self._interventions = []
-        self._run_action_times = []
+        self._pending_override = ""
+        self._limiter = policy_engine.RunLimiter()
         self._armoriq_denial = None   # set when ArmorIQ refuses the plan's intent
         self._armoriq_token = None    # signed intent token when authorized
         # Fresh Agent S trajectory per run — its reflection/trajectory state is
@@ -1022,6 +1035,11 @@ class ShepherdExecutionEngine:
         except Exception:
             pass
         monitored = set(routine.high_stakes_steps) | dynamic_risky | eval_promoted
+        monitored |= {i for i, s in enumerate(routine.steps) if s.monitor_trigger}
+        # Nobody reviewed a plan the model just drafted, so every step that acts is
+        # checked, as every turn of the reactive loop is.
+        if resolved.routine_id == AUTONOMOUS_ROUTINE_ID:
+            monitored |= {i for i, s in enumerate(routine.steps) if s.action != "wait"}
 
         try:
             with self._telemetry.span("routine.execute", oi_kind="CHAIN") as span:
@@ -1032,8 +1050,6 @@ class ShepherdExecutionEngine:
                 span.set_attribute("routine.mode", self._mode)
                 for k, v in variables.items():
                     span.set_attribute(f"routine.variable.{k}", v)
-
-                limits = policy_engine.get_limits()
 
                 for i, step in enumerate(routine.steps):
                     # ── halt check (boundary, never mid-click) ──────────────────
@@ -1047,31 +1063,16 @@ class ShepherdExecutionEngine:
                         })
                         break
 
-                    # ── containment: max steps per run ───────────────────────────
-                    max_steps = limits.get("max_steps_per_run", 0)
-                    if max_steps and i >= max_steps:
+                    # ── containment: steps per run, actions per minute ───────────
+                    over = self._limiter.exceeded()
+                    if over:
                         status = "aborted"
-                        error = f"Containment: run exceeded max_steps_per_run={max_steps}"
+                        error = f"Containment: {over.message}"
                         print(f"[containment] {error}")
                         event_bus.emit("execution.halted", {
-                            "run_id": run_id, "step_index": i, "reason": "containment_step_limit"
+                            "run_id": run_id, "step_index": i, "reason": over.reason,
                         })
                         break
-
-                    # ── containment: actions-per-minute rate limit ────────────────
-                    max_apm = limits.get("max_actions_per_minute", 0)
-                    if max_apm:
-                        now_t = time.time()
-                        self._run_action_times = [t for t in self._run_action_times if now_t - t < 60]
-                        if len(self._run_action_times) >= max_apm:
-                            status = "aborted"
-                            error = f"Containment: rate limit {max_apm} actions/min exceeded"
-                            print(f"[containment] {error}")
-                            event_bus.emit("execution.halted", {
-                                "run_id": run_id, "step_index": i, "reason": "containment_rate_limit"
-                            })
-                            break
-                        self._run_action_times.append(now_t)
 
                     # ── monitor check at high-stakes + dynamically risky boundaries ─
                     if i in monitored:
@@ -1403,7 +1404,8 @@ class ShepherdExecutionEngine:
             _wspan.set_attribute("workflow.id", workflow.id)
             _wspan.set_attribute("workflow.name", workflow.name or "")
             _wspan.set_attribute("workflow.goal", goal)
-            wf_run = self._run_workflow_agentic(workflow, goal=goal, params=params, profile=profile)
+            wf_run = self._run_workflow_agentic(
+                workflow, goal=goal, params=params, profile=profile, run_id=run_id)
             _wspan.set_attribute("workflow.status", wf_run.status)
             _wspan.set_attribute("workflow.steps", len(wf_run.path))
 
@@ -1483,7 +1485,7 @@ class ShepherdExecutionEngine:
         })
         return result
 
-    def _run_workflow_agentic(self, workflow, goal="", params=None, profile=None):
+    def _run_workflow_agentic(self, workflow, goal="", params=None, profile=None, run_id=""):
         """Walk a dispatched workflow's milestone graph **through the batched agentic
         loop** (design §0). For each milestone the agent is handed the milestone
         instruction + the next milestone + the outgoing edges/conditionals as
@@ -1525,6 +1527,8 @@ class ShepherdExecutionEngine:
         global_turn = 0
         seq = 0                      # monotonic step_no across milestones (incl. batched)
         self._agent_s.reset_autonomous()
+        self._pending_override = ""
+        self._limiter = policy_engine.RunLimiter()
 
         def _emit_passed(node) -> None:
             """A milestone the agent completed *within another milestone's batch*
@@ -1673,6 +1677,26 @@ class ShepherdExecutionEngine:
                             result_status, result_next = "blocked", "END"
                             blocked_on = "halt_requested"
                             break
+                        if plan.outcome == "action" and plan.code:
+                            over = self._limiter.exceeded()
+                            if over:
+                                result_status, result_next = "blocked", "END"
+                                blocked_on = f"Containment: {over.message}"
+                                break
+                            if self._check_monitor(
+                                RoutineStep(action="agent_s", description=cur.label),
+                                step_no, run_id, workflow.id,
+                            ) == "halt":
+                                result_status, result_next = "blocked", "END"
+                                blocked_on = "monitor_halt"
+                                break
+                            if self._pending_override:
+                                # "Continue, but do this instead": plan this turn again.
+                                instruction = f"{instruction}\n[human] {self._pending_override}"
+                                self._pending_override = ""
+                                if forward:
+                                    forward[0]["instruction"] = instruction
+                                continue
                         if plan.branch:
                             result_branch = plan.branch
                         if plan.completed:
@@ -2403,7 +2427,9 @@ class ShepherdExecutionEngine:
                 print(f"[verifier] failed (non-fatal, keeping flag): {ve}")
 
         # Approval gate — separated so exceptions here don't silently return "ok"
-        from engine.approvals import open_gate, suggestions_for
+        from engine.approvals import (
+            ANSWER_WITHIN_S, UNANSWERED, new_approval_id, open_gate, suggestions_for,
+        )
 
         sugg = suggestions_for(step.monitor_trigger)
 
@@ -2421,7 +2447,7 @@ class ShepherdExecutionEngine:
                 pass
 
         # Opened before the question goes out, so an instant answer is not lost.
-        approval_id = f"{run_id}-{index}-{uuid.uuid4().hex[:6]}"
+        approval_id = new_approval_id(run_id, index)
         gate = open_gate(approval_id)
         event_bus.emit("monitor.alert", {
             "approval_id":        approval_id,
@@ -2451,9 +2477,8 @@ class ShepherdExecutionEngine:
                     print(f"[voice] gate non-fatal: {e}")
             threading.Thread(target=_voice_gate, daemon=True).start()
 
-        default   = "approve" if verdict == "flag" else "halt"
-        answer    = gate.wait(timeout=30.0, halted=self._halt_flag.is_set)
-        decision  = answer.decision if answer else default
+        answer    = gate.wait(timeout=ANSWER_WITHIN_S, halted=self._halt_flag.is_set)
+        decision  = answer.decision if answer else UNANSWERED[verdict]
 
         # Speak the outcome so a hands-free operator hears the result (best-effort).
         if FEATURES["deepgram"] and getattr(_cfg, "VOICE_OVERSIGHT", False):

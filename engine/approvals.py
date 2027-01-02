@@ -15,6 +15,7 @@ Server / voice side:
 """
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -54,6 +55,15 @@ class Gate:
                 _gates.pop(self.id, None)
         # Read after the gate is gone, so an answer reported as accepted is used.
         return self._answer
+
+
+# What happens to a step when nobody answers.
+UNANSWERED = {"flag": "approve", "halt": "halt"}
+ANSWER_WITHIN_S = 30.0
+
+
+def new_approval_id(run_id: str, step_index: int) -> str:
+    return f"{run_id}-{step_index}-{uuid.uuid4().hex[:6]}"
 
 
 # Context-specific suggestions surfaced in the dashboard intervention panel.

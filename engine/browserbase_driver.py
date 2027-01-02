@@ -14,7 +14,8 @@ session/worker halt flag between ops.)
 
 Oversight is preserved: every ``goto`` URL is checked against the policy
 containment allowlist + SSRF floor before navigation, exactly like the desktop
-``open_app``/``browser`` paths.
+``open_app``/``browser`` paths, and before every click or keystroke the visible page
+text goes through the same screen rules the desktop monitor applies to its screenshot.
 
 Degrades gracefully: with no session (stub) or no ANTHROPIC_API_KEY it returns a
 clean ``failed``/``aborted`` result instead of raising.
@@ -41,6 +42,41 @@ _MAX_CONSEC_ERRORS = 4
 # agent gets to re-plan, instead of burning the old 8s on every miss.
 _ACTION_TIMEOUT_MS = 5000
 _BROWSERBASE_ROUTINE_ID = "BROWSERBASE"
+# Ops that change something on the page, as opposed to looking at it.
+_ACTING_OPS = ("click", "fill", "type", "press")
+
+# What a person would see in the window right now: text inside the viewport, plus field
+# hints (placeholder, label, "password" for masked fields) that are not text nodes.
+_VISIBLE_TEXT_JS = """() => {
+  const seen = (r) => r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
+    && r.top < innerHeight && r.left < innerWidth;
+  const out = [document.title];
+  if (document.body) {
+    const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    while (walk.nextNode()) {
+      const text = walk.currentNode.nodeValue.trim();
+      const el = walk.currentNode.parentElement;
+      if (!text || !el || getComputedStyle(el).visibility === "hidden") continue;
+      range.selectNodeContents(walk.currentNode);
+      if ([...range.getClientRects()].some(seen)) out.push(text);
+    }
+    for (const el of document.querySelectorAll("input, textarea")) {
+      if (!seen(el.getBoundingClientRect())) continue;
+      out.push(el.placeholder || "", el.getAttribute("aria-label") || "");
+      if (el.type === "password") out.push("password");
+    }
+  }
+  return out.join(" ").replace(/\\s+/g, " ");
+}"""
+
+
+class _Replan(Exception):
+    """A human said "continue, but do this instead": drop the batch and plan again."""
+
+
+class _Halted(Exception):
+    """The monitor (or the human it asked) stopped the run."""
 
 
 class BrowserbaseDriver:
@@ -58,6 +94,7 @@ class BrowserbaseDriver:
         self._on_event = on_event
         self._halt = halt or threading.Event()
         self._history: list[str] = []
+        self._approved: set[str] = set()   # reasons a human accepted for this batch
 
     # ── public ────────────────────────────────────────────────────────────────
     def run(self, goal: str, params: Optional[dict] = None) -> ExecutionResult:
@@ -98,6 +135,7 @@ class BrowserbaseDriver:
     def _loop(self, goal: str, run_id: str) -> tuple[str, Optional[str], int]:
         steps = 0
         consec_errors = 0
+        limiter = policy_engine.RunLimiter()
         for turn in range(_MAX_TURNS):
             if self._halt.is_set() or self._session.halted:
                 return "aborted", "halt_requested", steps
@@ -113,6 +151,7 @@ class BrowserbaseDriver:
             ops = plan.get("ops") or []
             if not ops:
                 continue  # nothing to do this turn → re-observe
+            self._approved.clear()
             for op in ops:
                 if self._halt.is_set() or self._session.halted:
                     return "aborted", "halt_requested", steps
@@ -122,13 +161,27 @@ class BrowserbaseDriver:
                     "total": _MAX_TURNS,
                 })
                 t0 = time.time()
+                over = limiter.exceeded()
+                if over:
+                    return "aborted", f"Containment: {over.message}", steps
                 try:
+                    self._check_page(op, run_id, steps)
                     self._exec_op(op)
                     self._emit("step.complete", {
                         "run_id": run_id, "agent_id": self._agent_id, "index": steps,
                         "status": "completed", "duration_ms": int((time.time() - t0) * 1000),
                     })
                     consec_errors = 0
+                except _Halted as e:
+                    self._emit("execution.halted", {
+                        "run_id": run_id, "agent_id": self._agent_id,
+                        "step_index": steps, "reason": "monitor_halt",
+                    })
+                    return "aborted", str(e), steps
+                except _Replan as e:
+                    self._history.append(f"OPERATOR SAYS (do this instead): {e}")
+                    steps += 1
+                    break
                 except Exception as e:  # noqa: BLE001
                     self._emit("step.error", {
                         "run_id": run_id, "agent_id": self._agent_id,
@@ -146,6 +199,44 @@ class BrowserbaseDriver:
                     break  # abandon the rest of this batch; re-plan next turn
                 steps += 1
         return "failed", f"turn budget exhausted ({_MAX_TURNS})", steps
+
+    # ── oversight ─────────────────────────────────────────────────────────────
+    def _check_page(self, op: dict, run_id: str, index: int) -> None:
+        """Policy check before an op that acts. Returns when it may go ahead. A page
+        that cannot be read raises, which the loop treats as a failed op."""
+        if (op.get("op") or "").lower() not in _ACTING_OPS:
+            return
+        text = " ".join(f.evaluate(_VISIBLE_TEXT_JS) for f in self._session.page.frames)
+        found = policy_engine.evaluate_screen(text)
+        if found is None or found["verdict"] not in ("flag", "halt"):
+            return
+        if found["reason"] in self._approved:
+            return
+
+        from engine.approvals import (
+            ANSWER_WITHIN_S, UNANSWERED, new_approval_id, open_gate,
+        )
+        verdict, reason = found["verdict"], found["reason"]
+        approval_id = new_approval_id(run_id, index)
+        gate = open_gate(approval_id)
+        self._emit("monitor.alert", {
+            "approval_id": approval_id, "agent_id": self._agent_id, "run_id": run_id,
+            "step_index": index, "verdict": verdict, "trigger": None,
+            "reason": f"{reason} (about to {self._describe(op)})",
+            "awaiting_approval": True, "suggestions": [], "history_note": "",
+        })
+        answer = gate.wait(ANSWER_WITHIN_S,
+                           halted=lambda: self._halt.is_set() or self._session.halted)
+        decision = answer.decision if answer else UNANSWERED[verdict]
+        self._emit("monitor.decision", {
+            "approval_id": approval_id, "agent_id": self._agent_id, "run_id": run_id,
+            "step_index": index, "decision": decision, "answered": answer is not None,
+        })
+        if decision == "halt":
+            raise _Halted(reason)
+        if decision == "override":
+            raise _Replan(answer.instruction)
+        self._approved.add(reason)
 
     # ── actuation (under the session lease) ───────────────────────────────────
     def _exec_op(self, op: dict) -> None:
