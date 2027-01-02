@@ -793,11 +793,12 @@ function onStepErr(d){
 }
 
 function onExecDone(d){
-  const st = d.status === 'completed' ? 'done' : d.status === 'aborted' ? 'halted' : 'failed';
-  setStatus(st, d.status === 'completed' ? 'Completed' : d.status === 'aborted' ? 'Halted' : 'Failed');
+  const stopped = d.status === 'aborted' || d.status === 'suspended';
+  const st = d.status === 'completed' ? 'done' : stopped ? 'halted' : 'failed';
+  setStatus(st, d.status === 'completed' ? 'Completed' : stopped ? 'Halted' : 'Failed');
   log('EXEC', '—', d.status.toUpperCase() + ' · ' + d.duration_ms + 'ms',
     d.status === 'completed' ? 'ok' : 'fail', d.duration_ms);
-  if(d.status !== 'aborted') vignette(false);
+  if(!stopped) vignette(false);
   setTimeout(loadRuns, 1200);
   // Refresh evolution stats after the run so confidence bars reflect latest data
   if(S.routineId) setTimeout(() => fetchStats(S.routineId), 1500);
@@ -958,7 +959,10 @@ function onWfDone(d){
   WF.active = null; WF.awaiting = false;
   $t('wf-meta-status', ` · ${d.status} (${d.steps} steps, taught ${d.taught})`);
   renderWf();
-  if(S.status === 'live') setStatus('done', 'Workflow complete');
+  if(S.status === 'live'){
+    if(d.status === 'completed') setStatus('done', 'Workflow complete');
+    else setStatus('halted', 'Workflow stopped');
+  }
 }
 
 function onWfBaked(d){

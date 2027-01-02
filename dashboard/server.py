@@ -294,8 +294,9 @@ def _track_state(message: dict) -> None:
     elif t == "step.start":
         _state["step_index"] = d.get("index")
     elif t in ("execution.complete", "execution.halted"):
-        _state.update(status="halted" if t == "execution.halted" else "idle",
-                      step_index=None)
+        # A suspended run ends with execution.complete too, but it waits to be resumed.
+        halted = t == "execution.halted" or d.get("status") == "suspended"
+        _state.update(status="halted" if halted else "idle", step_index=None)
     elif t == "monitor.alert":
         _state["status"] = "halted"
         _create_intervention(d)

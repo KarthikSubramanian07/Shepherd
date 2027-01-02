@@ -60,3 +60,11 @@ def test_own_clients_still_work(client, headers):
 def test_bracketed_ipv6_and_trailing_dot_hosts(client):
     assert client.get("/api/status", headers={"Host": "[::1]:8765"}).status_code == 200
     assert client.get("/api/status", headers={"Host": "localhost.:8765"}).status_code == 200
+
+
+def test_suspended_run_is_still_shown_as_halted(monkeypatch):
+    monkeypatch.setattr(server, "_state", dict(server._state))
+    for status, shown in (("suspended", "halted"), ("aborted", "idle"), ("completed", "idle")):
+        server._track_state({"type": "execution.start", "data": {"run_id": "r"}})
+        server._track_state({"type": "execution.complete", "data": {"status": status}})
+        assert server._state["status"] == shown

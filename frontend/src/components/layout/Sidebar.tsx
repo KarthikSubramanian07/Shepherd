@@ -88,7 +88,9 @@ export function Sidebar() {
   const halted = state.status === "halted";
   const watchHex = halted ? "#bb4a3a" : running ? "#cf6a43" : "#2c6e60";
   const watchLabel = halted
-    ? "Halted, needs you"
+    ? state.monitorAlert
+      ? "Halted, needs you"
+      : "Stopped"
     : running
       ? "Watching a run"
       : "On watch";
